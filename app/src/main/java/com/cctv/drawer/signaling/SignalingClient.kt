@@ -1,0 +1,145 @@
+package com.cctv.drawer.signaling
+
+import android.util.Log
+import com.cctv.drawer.common.AppConstants
+import com.google.gson.Gson
+import com.google.gson.JsonObject
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import org.eclipse.paho.client.mqttv3.*
+import org.eclipse.paho.client.mqttv3.persist.MemoryPersistence
+import java.util.UUID
+
+/**
+ * Remote Signaling Client (Option B):
+ * Facilitates instantaneous communication between the Camera Phone and Viewer Phone
+ * over 4G/5G mobile data or Wi-Fi without firewall or port-forwarding issues.
+ */
+class SignalingClient(
+    private val pairingId: String,
+    private val isCamera: Boolean,
+    private val onMessageReceived: (topic: String, message: JsonObject) -> Unit
+) {
+    private val tag = "SignalingClient"
+    private var mqttClient: MqttAsyncClient? = null
+    private val gson = Gson()
+    private val scope = CoroutineScope(Dispatchers.IO)
+
+    private val baseTopic = "${AppConstants.DEFAULT_TOPIC_PREFIX}$pairingId"
+    private val statusTopic = "$baseTopic${AppConstants.TOPIC_STATUS}"
+    private val commandTopic = "$baseTopic${AppConstants.TOPIC_COMMAND}"
+    private val streamTopic = "$baseTopic${AppConstants.TOPIC_STREAM}"
+
+    fun connect(onConnected: (() -> Unit)? = null) {
+        scope.launch {
+            try {
+                val clientId = (if (isCamera) "cam_" else "view_") + UUID.randomUUID().toString().substring(0, 8)
+                mqttClient = MqttAsyncClient(AppConstants.DEFAULT_BROKER_URL, clientId, MemoryPersistence())
+
+                val options = MqttConnectOptions().apply {
+                    isCleanSession = true
+                    connectionTimeout = 15
+                    keepAliveInterval = 30
+                    isAutomaticReconnect = true
+                }
+
+                mqttClient?.setCallback(object : MqttCallbackExtended {
+                    override fun connectComplete(reconnect: Boolean, serverURI: String?) {
+                        Log.d(tag, "Connected to Signaling Broker (reconnect: $reconnect)")
+                        subscribeToTopics()
+                        onConnected?.invoke()
+                    }
+
+                    override fun connectionLost(cause: Throwable?) {
+                        Log.w(tag, "Connection lost: ${cause?.message}")
+                    }
+
+                    override fun messageArrived(topic: String?, message: MqttMessage?) {
+                        try {
+                            val payload = String(message?.payload ?: ByteArray(0))
+                            val json = gson.fromJson(payload, JsonObject::class.java)
+                            topic?.let { onMessageReceived(it, json) }
+                        } catch (e: Exception) {
+                            Log.e(tag, "Error parsing message from $topic: ${e.message}")
+                        }
+                    }
+
+                    override fun deliveryComplete(token: IMqttDeliveryToken?) {}
+                })
+
+                mqttClient?.connect(options)
+            } catch (e: Exception) {
+                Log.e(tag, "Failed to initiate MQTT connection: ${e.message}")
+            }
+        }
+    }
+
+    private fun subscribeToTopics() {
+        try {
+            if (isCamera) {
+                // Camera listens to commands from the viewer ("wake_live", "stop_live")
+                mqttClient?.subscribe(commandTopic, 1)
+                mqttClient?.subscribe(streamTopic, 1)
+            } else {
+                // Viewer listens to status updates ("opened", "closed") and stream data
+                mqttClient?.subscribe(statusTopic, 1)
+                mqttClient?.subscribe(streamTopic, 1)
+            }
+            Log.d(tag, "Subscribed to relevant signaling topics for role: ${if (isCamera) "Camera" else "Viewer"}")
+        } catch (e: Exception) {
+            Log.e(tag, "Error subscribing: ${e.message}")
+        }
+    }
+
+    fun sendDrawerOpened(timestamp: Long) {
+        val payload = JsonObject().apply {
+            addProperty("event", "opened")
+            addProperty("timestamp", timestamp)
+        }
+        publish(statusTopic, payload)
+    }
+
+    fun sendDrawerClosed(timestamp: Long, durationSeconds: Long, clipPath: String?) {
+        val payload = JsonObject().apply {
+            addProperty("event", "closed")
+            addProperty("timestamp", timestamp)
+            addProperty("duration", durationSeconds)
+            addProperty("clip", clipPath ?: "")
+        }
+        publish(statusTopic, payload)
+    }
+
+    fun requestLiveFeed(start: Boolean) {
+        val payload = JsonObject().apply {
+            addProperty("command", if (start) "wake_live" else "stop_live")
+        }
+        publish(commandTopic, payload)
+    }
+
+    fun sendStreamData(data: JsonObject) {
+        publish(streamTopic, data)
+    }
+
+    private fun publish(topic: String, json: JsonObject) {
+        scope.launch {
+            try {
+                if (mqttClient?.isConnected == true) {
+                    val message = MqttMessage(json.toString().toByteArray()).apply { qos = 1 }
+                    mqttClient?.publish(topic, message)
+                }
+            } catch (e: Exception) {
+                Log.e(tag, "Publish failed to $topic: ${e.message}")
+            }
+        }
+    }
+
+    fun disconnect() {
+        try {
+            mqttClient?.disconnect()
+            mqttClient?.close()
+        } catch (e: Exception) {
+            e.printStackTrace()
+        }
+    }
+}

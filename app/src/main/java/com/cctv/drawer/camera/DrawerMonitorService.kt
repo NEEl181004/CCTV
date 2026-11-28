@@ -1,0 +1,240 @@
+package com.cctv.drawer.camera
+
+import android.app.*
+import android.content.Context
+import android.content.Intent
+import android.hardware.Sensor
+import android.hardware.SensorEvent
+import android.hardware.SensorEventListener
+import android.hardware.SensorManager
+import android.os.Build
+import android.os.IBinder
+import android.os.PowerManager
+import android.util.Log
+import androidx.core.app.NotificationCompat
+import com.cctv.drawer.MainActivity
+import com.cctv.drawer.R
+import com.cctv.drawer.common.AppConstants
+import com.cctv.drawer.signaling.SignalingClient
+import com.google.gson.JsonObject
+import java.io.File
+import kotlin.math.sqrt
+
+/**
+ * Ultra-Low-Power Drawer Monitor Foreground Service:
+ * Stays alive with screen OFF via PARTIAL_WAKE_LOCK while drawing only 2-5mA.
+ * Listens to linear acceleration along the drawer axis.
+ * Immediately notifies the Viewer and records when the drawer opens;
+ * saves clip and notifies when closed.
+ * Also handles on-demand live feed wake commands when the drawer is closed.
+ */
+class DrawerMonitorService : Service(), SensorEventListener {
+
+    private val tag = "DrawerMonitorService"
+
+    private lateinit var sensorManager: SensorManager
+    private var accelSensor: Sensor? = null
+    private var wakeLock: PowerManager.WakeLock? = null
+
+    private var signalingClient: SignalingClient? = null
+    private var cameraRecorder: SilentCameraRecorder? = null
+
+    // Drawer State Tracking
+    private var isDrawerOpen = false
+    private var drawerOpenTime: Long = 0
+    private var lastMovementTime: Long = 0
+    private var currentRecordingFile: File? = null
+
+    // Dynamic Sensitivity (m/s²)
+    private var triggerThreshold = 1.5f
+
+    // Live Stream state
+    private var isLiveStreamActive = false
+
+    override fun onCreate() {
+        super.onCreate()
+        sensorManager = getSystemService(Context.SENSOR_SERVICE) as SensorManager
+        cameraRecorder = SilentCameraRecorder(this)
+
+        // Acquire partial wake lock to allow sensor processing while screen is OFF
+        val powerManager = getSystemService(Context.POWER_SERVICE) as PowerManager
+        wakeLock = powerManager.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "DrawerCCTV:MonitorWakeLock").apply {
+            setReferenceCounted(false)
+            acquire()
+        }
+
+        setupNotificationChannel()
+        startForeground(1001, buildNotification("Drawer CCTV Armed - Ultra-Low Power Active"))
+
+        loadPreferences()
+        initSignaling()
+        initSensors()
+    }
+
+    private fun loadPreferences() {
+        val prefs = getSharedPreferences(AppConstants.PREFS_NAME, Context.MODE_PRIVATE)
+        val sensitivityProgress = prefs.getInt(AppConstants.KEY_SENSITIVITY, 15)
+        // Maps 1..30 slider to 0.5f .. 3.5f threshold
+        triggerThreshold = 0.5f + (sensitivityProgress / 10.0f)
+    }
+
+    private fun initSignaling() {
+        val prefs = getSharedPreferences(AppConstants.PREFS_NAME, Context.MODE_PRIVATE)
+        val pairingId = prefs.getString(AppConstants.KEY_PAIRING_ID, "default-drawer") ?: "default-drawer"
+
+        signalingClient = SignalingClient(pairingId, isCamera = true) { topic, json ->
+            handleRemoteCommand(json)
+        }
+        signalingClient?.connect()
+    }
+
+    private fun handleRemoteCommand(json: JsonObject) {
+        val command = json.get("command")?.asString ?: return
+        when (command) {
+            "wake_live" -> {
+                Log.d(tag, "Remote on-demand live feed requested")
+                startLiveFeed()
+            }
+            "stop_live" -> {
+                Log.d(tag, "Remote live feed stopped")
+                stopLiveFeed()
+            }
+        }
+    }
+
+    private fun initSensors() {
+        // Try linear acceleration (gravity-isolated); fallback to standard accelerometer
+        accelSensor = sensorManager.getDefaultSensor(Sensor.TYPE_LINEAR_ACCELERATION)
+            ?: sensorManager.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)
+
+        accelSensor?.let {
+            // SENSOR_DELAY_NORMAL (sampling ~5-10Hz) for absolute minimum power draw
+            sensorManager.registerListener(this, it, SensorManager.SENSOR_DELAY_NORMAL)
+        }
+    }
+
+    override fun onSensorChanged(event: SensorEvent?) {
+        event ?: return
+
+        val x = event.values[0]
+        val y = event.values[1]
+        val z = event.values[2]
+
+        val magnitude = sqrt((x * x + y * y + z * z).toDouble()).toFloat()
+
+        // If drawer is closed, check for opening jerk / slide
+        if (!isDrawerOpen) {
+            if (magnitude > triggerThreshold) {
+                onDrawerOpened()
+            }
+        } else {
+            // Drawer is currently open; track stillness to detect when it closes
+            if (magnitude > 0.8f) {
+                lastMovementTime = System.currentTimeMillis()
+            } else {
+                // If drawer has been stationary for 3.5 seconds, consider it closed
+                if (System.currentTimeMillis() - lastMovementTime > 3500) {
+                    onDrawerClosed()
+                }
+            }
+        }
+    }
+
+    private fun onDrawerOpened() {
+        isDrawerOpen = true
+        drawerOpenTime = System.currentTimeMillis()
+        lastMovementTime = drawerOpenTime
+
+        Log.d(tag, "🚨 DRAWER OPENED DETECTED! Initiating silent recording and alert...")
+
+        // 1. Send instant alert to Viewer phone
+        signalingClient?.sendDrawerOpened(drawerOpenTime)
+
+        // 2. Start silent video recording immediately
+        cameraRecorder?.startRecording(
+            onStarted = { file ->
+                currentRecordingFile = file
+            },
+            onError = { error ->
+                Log.e(tag, "Camera recording error: $error")
+            }
+        )
+    }
+
+    private fun onDrawerClosed() {
+        val closeTime = System.currentTimeMillis()
+        val durationSeconds = (closeTime - drawerOpenTime) / 1000
+        isDrawerOpen = false
+
+        Log.d(tag, "🔒 DRAWER CLOSED! Duration: ${durationSeconds}s. Saving clip...")
+
+        // 1. Stop recording and save file
+        val savedFile = cameraRecorder?.stopRecording()
+
+        // 2. Send instant closing alert to Viewer phone
+        signalingClient?.sendDrawerClosed(closeTime, durationSeconds, savedFile?.absolutePath)
+    }
+
+    private fun startLiveFeed() {
+        if (isLiveStreamActive || isDrawerOpen) return
+        isLiveStreamActive = true
+
+        // If viewer wants live feed while drawer is closed, start camera
+        cameraRecorder?.startRecording(
+            onStarted = { file -> currentRecordingFile = file },
+            onError = { err -> Log.e(tag, "Live stream camera error: $err") }
+        )
+    }
+
+    private fun stopLiveFeed() {
+        if (!isLiveStreamActive) return
+        isLiveStreamActive = false
+        cameraRecorder?.stopRecording()
+    }
+
+    override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {}
+
+    private fun setupNotificationChannel() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val channel = NotificationChannel(
+                AppConstants.NOTIFICATION_CHANNEL_MONITOR,
+                "Drawer CCTV Monitor",
+                NotificationManager.IMPORTANCE_LOW
+            ).apply {
+                description = "Keeps the drawer camera sensor monitoring in ultra-low power"
+                setShowBadge(false)
+            }
+            val manager = getSystemService(NotificationManager::class.java)
+            manager.createNotificationChannel(channel)
+        }
+    }
+
+    private fun buildNotification(text: String): Notification {
+        val intent = Intent(this, MainActivity::class.java)
+        val pendingIntent = PendingIntent.getActivity(
+            this, 0, intent,
+            PendingIntent.FLAG_UPDATE_CURRENT or (if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) PendingIntent.FLAG_IMMUTABLE else 0)
+        )
+
+        return NotificationCompat.Builder(this, AppConstants.NOTIFICATION_CHANNEL_MONITOR)
+            .setContentTitle("🔒 Drawer CCTV")
+            .setContentText(text)
+            .setSmallIcon(R.mipmap.ic_launcher)
+            .setContentIntent(pendingIntent)
+            .setOngoing(true)
+            .setPriority(NotificationCompat.PRIORITY_LOW)
+            .build()
+    }
+
+    override fun onDestroy() {
+        sensorManager.unregisterListener(this)
+        cameraRecorder?.stopRecording()
+        signalingClient?.disconnect()
+        wakeLock?.let {
+            if (it.isHeld) it.release()
+        }
+        super.onDestroy()
+    }
+
+    override fun onBind(intent: Intent?): IBinder? = null
+}

@@ -1,0 +1,13 @@
+<resources>
+    <string name="app_name">Drawer CCTV</string>
+    <string name="role_title">Select Device Role</string>
+    <string name="role_camera_title">Camera Node (In-Drawer)</string>
+    <string name="role_camera_desc">Ultra-low-power headless monitor. Detects drawer open/close via accelerometer, records silently, sends alerts, and serves on-demand live feed.</string>
+    <string name="role_viewer_title">Viewer Node (Owner\'s Phone)</string>
+    <string name="role_viewer_desc">Biometrically secured dashboard. Receives real-time alerts, views on-demand live video, and reviews recorded events.</string>
+    <string name="pairing_code_label">Drawer ID / Pairing Key</string>
+    <string name="btn_start_camera">Arm Drawer Camera</string>
+    <string name="btn_open_viewer">Open Viewer Dashboard</string>
+    <string name="btn_check_update">Check for App Updates</string>
+    <string name="battery_optimize_desc">Samsung A7 (2016) battery optimization exemption is required so Android doesn\'t kill the service when the screen is off.</string>
+</resources>
