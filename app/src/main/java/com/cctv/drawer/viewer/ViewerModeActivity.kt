@@ -1,6 +1,7 @@
 package com.cctv.drawer.viewer
 
 import android.content.Context
+import android.graphics.BitmapFactory
 import android.media.RingtoneManager
 import android.os.Build
 import android.os.Bundle
@@ -83,10 +84,28 @@ class ViewerModeActivity : AppCompatActivity() {
                 handleRemoteStatus(json)
             }
         }
+        signalingClient?.onFrameReceived = { frameBytes ->
+            handleLiveFrame(frameBytes)
+        }
         signalingClient?.connect {
             runOnUiThread {
                 addLogEntry("📡 Connected to Drawer Network ($pairingId)")
             }
+        }
+    }
+
+    private fun handleLiveFrame(frameBytes: ByteArray) {
+        try {
+            val bitmap = BitmapFactory.decodeByteArray(frameBytes, 0, frameBytes.size) ?: return
+            runOnUiThread {
+                if (isLiveStreamActive) {
+                    binding.ivLiveFrame.setImageBitmap(bitmap)
+                    binding.ivLiveFrame.visibility = View.VISIBLE
+                    binding.layoutStreamPlaceholder.visibility = View.GONE
+                }
+            }
+        } catch (e: Exception) {
+            e.printStackTrace()
         }
     }
 
@@ -116,7 +135,8 @@ class ViewerModeActivity : AppCompatActivity() {
             isLiveStreamActive = true
             binding.btnToggleLiveFeed.text = "⏹️ Stop Live Feed"
             binding.btnToggleLiveFeed.backgroundTintList = ContextCompat.getColorStateList(this, R.color.accent_red)
-            binding.videoSurface.visibility = View.VISIBLE
+            binding.ivLiveFrame.visibility = View.GONE
+            binding.layoutStreamPlaceholder.visibility = View.VISIBLE
             binding.tvLivePlaceholder.text = "Waking camera and receiving live stream..."
             signalingClient?.requestLiveFeed(true)
             addLogEntry("👁️ Requested live feed from drawer camera")
@@ -124,7 +144,9 @@ class ViewerModeActivity : AppCompatActivity() {
             isLiveStreamActive = false
             binding.btnToggleLiveFeed.text = "👁️ Wake & View Live Feed"
             binding.btnToggleLiveFeed.backgroundTintList = ContextCompat.getColorStateList(this, R.color.accent)
-            binding.videoSurface.visibility = View.GONE
+            binding.ivLiveFrame.visibility = View.GONE
+            binding.ivLiveFrame.setImageBitmap(null)
+            binding.layoutStreamPlaceholder.visibility = View.VISIBLE
             binding.tvLivePlaceholder.text = "Camera is in Ultra-Low Power Standby"
             signalingClient?.requestLiveFeed(false)
             addLogEntry("⏹️ Stopped live feed. Camera returned to ultra-low power standby.")

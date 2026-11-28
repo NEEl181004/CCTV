@@ -42,6 +42,7 @@ class DrawerMonitorService : Service(), SensorEventListener {
 
     private var signalingClient: SignalingClient? = null
     private var cameraRecorder: SilentCameraRecorder? = null
+    private var liveBroadcaster: LiveStreamBroadcaster? = null
     private lateinit var telegramUploader: TelegramCloudUploader
     private val serviceScope = CoroutineScope(Dispatchers.IO)
 
@@ -64,6 +65,9 @@ class DrawerMonitorService : Service(), SensorEventListener {
             sensorManager = getSystemService(Context.SENSOR_SERVICE) as SensorManager
             cameraRecorder = SilentCameraRecorder(this)
             telegramUploader = TelegramCloudUploader(this)
+            liveBroadcaster = LiveStreamBroadcaster(this) { jpegBytes ->
+                signalingClient?.sendStreamFrame(jpegBytes)
+            }
 
             // Acquire partial wake lock to allow sensor processing while screen is OFF
             val powerManager = getSystemService(Context.POWER_SERVICE) as PowerManager
@@ -243,18 +247,19 @@ class DrawerMonitorService : Service(), SensorEventListener {
     private fun startLiveFeed() {
         if (isLiveStreamActive || isDrawerOpen) return
         isLiveStreamActive = true
+        Log.i(tag, "Starting live video stream broadcast to viewer...")
 
-        // If viewer wants live feed while drawer is closed, start camera
-        cameraRecorder?.startRecording(
-            onStarted = { file -> currentRecordingFile = file },
-            onError = { err -> Log.e(tag, "Live stream camera error: $err") }
-        )
+        liveBroadcaster?.startStreaming { err ->
+            Log.e(tag, "Live stream broadcast error: $err")
+            isLiveStreamActive = false
+        }
     }
 
     private fun stopLiveFeed() {
         if (!isLiveStreamActive) return
         isLiveStreamActive = false
-        cameraRecorder?.stopRecording()
+        Log.i(tag, "Stopping live video stream broadcast...")
+        liveBroadcaster?.stopStreaming()
     }
 
     override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {}
@@ -293,6 +298,7 @@ class DrawerMonitorService : Service(), SensorEventListener {
 
     override fun onDestroy() {
         sensorManager.unregisterListener(this)
+        liveBroadcaster?.stopStreaming()
         cameraRecorder?.stopRecording()
         signalingClient?.disconnect()
         wakeLock?.let {

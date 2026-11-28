@@ -31,6 +31,8 @@ class SignalingClient(
     private val commandTopic = "$baseTopic${AppConstants.TOPIC_COMMAND}"
     private val streamTopic = "$baseTopic${AppConstants.TOPIC_STREAM}"
 
+    var onFrameReceived: ((ByteArray) -> Unit)? = null
+
     fun connect(onConnected: (() -> Unit)? = null) {
         scope.launch {
             try {
@@ -57,9 +59,13 @@ class SignalingClient(
 
                     override fun messageArrived(topic: String?, message: MqttMessage?) {
                         try {
-                            val payload = String(message?.payload ?: ByteArray(0))
-                            val json = gson.fromJson(payload, JsonObject::class.java)
-                            topic?.let { onMessageReceived(it, json) }
+                            if (topic == streamTopic) {
+                                message?.payload?.let { onFrameReceived?.invoke(it) }
+                            } else {
+                                val payload = String(message?.payload ?: ByteArray(0))
+                                val json = gson.fromJson(payload, JsonObject::class.java)
+                                topic?.let { onMessageReceived(it, json) }
+                            }
                         } catch (e: Exception) {
                             Log.e(tag, "Error parsing message from $topic: ${e.message}")
                         }
@@ -119,6 +125,20 @@ class SignalingClient(
 
     fun sendStreamData(data: JsonObject) {
         publish(streamTopic, data)
+    }
+
+    fun sendStreamFrame(jpegBytes: ByteArray) {
+        scope.launch {
+            try {
+                if (mqttClient?.isConnected == true) {
+                    // QoS 0 for real-time video frames (drop late frames instead of stalling)
+                    val message = MqttMessage(jpegBytes).apply { qos = 0 }
+                    mqttClient?.publish(streamTopic, message)
+                }
+            } catch (e: Exception) {
+                // Ignore transient frame drop
+            }
+        }
     }
 
     private fun publish(topic: String, json: JsonObject) {
