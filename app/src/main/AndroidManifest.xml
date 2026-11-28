@@ -34,6 +34,7 @@
     <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32" />
 
     <application
+        android:name=".DrawerApp"
         android:allowBackup="true"
         android:icon="@mipmap/ic_launcher"
         android:label="@string/app_name"
@@ -70,7 +71,6 @@
             android:name=".camera.DrawerMonitorService"
             android:enabled="true"
             android:exported="false"
-            android:foregroundServiceType="camera|microphone"
             tools:targetApi="29" />
 
         <!-- FileProvider for Seamless GitHub Releases Auto-Update -->

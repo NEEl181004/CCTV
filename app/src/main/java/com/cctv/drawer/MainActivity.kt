@@ -43,6 +43,20 @@ class MainActivity : AppCompatActivity() {
         loadSavedConfig()
         requestAppPermissions()
         setupListeners()
+        checkPreviousCrash()
+    }
+
+    private fun checkPreviousCrash() {
+        val prefs = getSharedPreferences(AppConstants.PREFS_NAME, Context.MODE_PRIVATE)
+        val trace = prefs.getString("last_crash_trace", null)
+        if (trace != null) {
+            prefs.edit().remove("last_crash_trace").apply()
+            android.app.AlertDialog.Builder(this)
+                .setTitle("Reported Diagnostic Log")
+                .setMessage(trace.take(600) + if (trace.length > 600) "..." else "")
+                .setPositiveButton("Dismiss", null)
+                .show()
+        }
     }
 
     private fun loadSavedConfig() {

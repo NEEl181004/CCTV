@@ -60,23 +60,37 @@ class DrawerMonitorService : Service(), SensorEventListener {
 
     override fun onCreate() {
         super.onCreate()
-        sensorManager = getSystemService(Context.SENSOR_SERVICE) as SensorManager
-        cameraRecorder = SilentCameraRecorder(this)
-        telegramUploader = TelegramCloudUploader(this)
+        try {
+            sensorManager = getSystemService(Context.SENSOR_SERVICE) as SensorManager
+            cameraRecorder = SilentCameraRecorder(this)
+            telegramUploader = TelegramCloudUploader(this)
 
-        // Acquire partial wake lock to allow sensor processing while screen is OFF
-        val powerManager = getSystemService(Context.POWER_SERVICE) as PowerManager
-        wakeLock = powerManager.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "DrawerCCTV:MonitorWakeLock").apply {
-            setReferenceCounted(false)
-            acquire()
+            // Acquire partial wake lock to allow sensor processing while screen is OFF
+            val powerManager = getSystemService(Context.POWER_SERVICE) as PowerManager
+            wakeLock = powerManager.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "DrawerCCTV:MonitorWakeLock").apply {
+                setReferenceCounted(false)
+                acquire(24 * 60 * 60 * 1000L) // 24 hours safe timeout
+            }
+
+            setupNotificationChannel()
+            startForeground(1001, buildNotification("Drawer CCTV Armed - Ultra-Low Power Active"))
+
+            loadPreferences()
+            initSignaling()
+            initSensors()
+        } catch (e: Exception) {
+            Log.e(tag, "Fatal error initializing DrawerMonitorService: ${e.message}", e)
         }
+    }
 
-        setupNotificationChannel()
-        startForeground(1001, buildNotification("Drawer CCTV Armed - Ultra-Low Power Active"))
-
-        loadPreferences()
-        initSignaling()
-        initSensors()
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        try {
+            setupNotificationChannel()
+            startForeground(1001, buildNotification("Drawer CCTV Armed - Ultra-Low Power Active"))
+        } catch (e: Exception) {
+            Log.e(tag, "Error in onStartCommand: ${e.message}", e)
+        }
+        return START_STICKY
     }
 
     private fun loadPreferences() {
@@ -270,7 +284,7 @@ class DrawerMonitorService : Service(), SensorEventListener {
         return NotificationCompat.Builder(this, AppConstants.NOTIFICATION_CHANNEL_MONITOR)
             .setContentTitle("🔒 Drawer CCTV")
             .setContentText(text)
-            .setSmallIcon(R.mipmap.ic_launcher)
+            .setSmallIcon(R.drawable.ic_cctv_lock)
             .setContentIntent(pendingIntent)
             .setOngoing(true)
             .setPriority(NotificationCompat.PRIORITY_LOW)
