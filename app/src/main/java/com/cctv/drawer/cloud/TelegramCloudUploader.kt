@@ -1,6 +1,7 @@
 package com.cctv.drawer.cloud
 
 import android.content.Context
+import android.os.Environment
 import android.util.Log
 import com.cctv.drawer.common.AppConstants
 import kotlinx.coroutines.Dispatchers
@@ -122,8 +123,28 @@ class TelegramCloudUploader(private val context: Context) {
                 Pair(false, "Upload failed: $errorMsg")
             }
         } catch (e: Exception) {
-            Log.e(tag, "Exception during Telegram upload: ${e.message}")
-            Pair(false, "Upload error: ${e.message}")
+            Log.e(tag, "Exception uploading video: ${e.message}")
+            Pair(false, "Upload exception: ${e.message}")
         }
+    }
+
+    suspend fun drainOfflinePool(autoDeleteLocal: Boolean = true): Int = withContext(Dispatchers.IO) {
+        val moviesDir = context.getExternalFilesDir(Environment.DIRECTORY_MOVIES) ?: context.filesDir
+        val pendingFiles = moviesDir.listFiles { file ->
+            file.isFile && file.name.startsWith("DRAWER_EVENT_") && file.name.endsWith(".mp4")
+        }?.sortedBy { it.lastModified() } ?: return@withContext 0
+
+        var uploadedCount = 0
+        for (file in pendingFiles) {
+            Log.d(tag, "Wi-Fi reconnected: Uploading pooled video ${file.name} to Telegram...")
+            val result = uploadVideo(file, durationSeconds = 15, autoDeleteLocal = autoDeleteLocal)
+            if (result.first) {
+                uploadedCount++
+            } else {
+                // Stop draining if network failed again
+                break
+            }
+        }
+        uploadedCount
     }
 }

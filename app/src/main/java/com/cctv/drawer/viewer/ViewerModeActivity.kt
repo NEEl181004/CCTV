@@ -1,6 +1,7 @@
 package com.cctv.drawer.viewer
 
 import android.content.Context
+import android.content.Intent
 import android.graphics.BitmapFactory
 import android.media.RingtoneManager
 import android.os.Build
@@ -28,6 +29,7 @@ class ViewerModeActivity : AppCompatActivity() {
 
     private lateinit var binding: ActivityViewerBinding
     private lateinit var authManager: BiometricAuthManager
+    private lateinit var historyManager: HistoryManager
     private var signalingClient: SignalingClient? = null
 
     private val eventLogs = ArrayList<String>()
@@ -42,6 +44,7 @@ class ViewerModeActivity : AppCompatActivity() {
         binding = ActivityViewerBinding.inflate(layoutInflater)
         setContentView(binding.root)
 
+        historyManager = HistoryManager(this)
         setupLogList()
         setupListeners()
 
@@ -54,6 +57,7 @@ class ViewerModeActivity : AppCompatActivity() {
                 isAuthorized = true
                 binding.root.visibility = View.VISIBLE
                 initSignaling()
+                startBackgroundViewerService()
             },
             onAuthFailed = { error ->
                 Toast.makeText(this, "Authentication failed: $error", Toast.LENGTH_SHORT).show()
@@ -64,9 +68,33 @@ class ViewerModeActivity : AppCompatActivity() {
         authManager.authenticate()
     }
 
+    override fun onResume() {
+        super.onResume()
+        if (isAuthorized && ::logAdapter.isInitialized) {
+            refreshLogs()
+        }
+    }
+
+    private fun startBackgroundViewerService() {
+        try {
+            val serviceIntent = Intent(this, ViewerNotificationService::class.java)
+            ContextCompat.startForegroundService(this, serviceIntent)
+        } catch (e: Exception) {
+            e.printStackTrace()
+        }
+    }
+
     private fun setupLogList() {
+        eventLogs.clear()
+        eventLogs.addAll(historyManager.getHistory())
         logAdapter = ArrayAdapter(this, android.R.layout.simple_list_item_1, eventLogs)
         binding.listEvents.adapter = logAdapter
+    }
+
+    private fun refreshLogs() {
+        eventLogs.clear()
+        eventLogs.addAll(historyManager.getHistory())
+        logAdapter.notifyDataSetChanged()
     }
 
     private fun setupListeners() {
@@ -79,6 +107,7 @@ class ViewerModeActivity : AppCompatActivity() {
         }
 
         binding.btnClearLog.setOnClickListener {
+            historyManager.clearHistory()
             eventLogs.clear()
             logAdapter.notifyDataSetChanged()
         }
@@ -185,6 +214,13 @@ class ViewerModeActivity : AppCompatActivity() {
                 binding.tvDrawerLiveBadge.setTextColor(ContextCompat.getColor(this, R.color.accent_green))
                 addLogEntry("🛡️ [$timeStr] Camera was ARMED")
             }
+            "monitoring_stopped" -> {
+                val reason = json.get("reason")?.asString ?: "Unknown reason"
+                binding.tvDrawerLiveBadge.text = "⚠️ MONITORING STOPPED"
+                binding.tvDrawerLiveBadge.setTextColor(ContextCompat.getColor(this, R.color.accent_red))
+                addLogEntry("⚠️ [$timeStr] Camera MONITORING STOPPED: $reason")
+                triggerAlarmNotice()
+            }
         }
     }
 
@@ -232,6 +268,7 @@ class ViewerModeActivity : AppCompatActivity() {
     }
 
     private fun addLogEntry(entry: String) {
+        historyManager.addEvent(entry)
         eventLogs.add(0, entry)
         logAdapter.notifyDataSetChanged()
     }

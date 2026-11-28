@@ -46,6 +46,12 @@ class SignalingClient(
                     keepAliveInterval = 30
                     isAutomaticReconnect = true
                     maxInflight = 200 // Prevent queue limit overflow
+
+                    // MQTT Last Will & Testament: If camera phone disconnects unexpectedly, broker alerts Viewer!
+                    if (isCamera) {
+                        val lwt = "{\"event\":\"monitoring_stopped\",\"reason\":\"Camera phone disconnected or lost power\"}".toByteArray()
+                        setWill(statusTopic, lwt, 1, false)
+                    }
                 }
 
                 mqttClient?.setCallback(object : MqttCallbackExtended {
@@ -149,6 +155,15 @@ class SignalingClient(
     fun sendDisarmedStatus() {
         val payload = JsonObject().apply {
             addProperty("event", "disarmed")
+        }
+        publish(statusTopic, payload)
+    }
+
+    fun sendMonitoringStopped(reason: String) {
+        val payload = JsonObject().apply {
+            addProperty("event", "monitoring_stopped")
+            addProperty("reason", reason)
+            addProperty("timestamp", System.currentTimeMillis())
         }
         publish(statusTopic, payload)
     }

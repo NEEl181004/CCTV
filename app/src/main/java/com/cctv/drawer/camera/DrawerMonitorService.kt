@@ -3,6 +3,10 @@ package com.cctv.drawer.camera
 import android.app.*
 import android.content.Context
 import android.content.Intent
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.hardware.Sensor
 import android.hardware.SensorEvent
 import android.hardware.SensorEventListener
@@ -46,15 +50,24 @@ class DrawerMonitorService : Service(), SensorEventListener {
     private lateinit var telegramUploader: TelegramCloudUploader
     private val serviceScope = CoroutineScope(Dispatchers.IO)
 
-    // Drawer State Tracking
-    private var isDrawerOpen = false
+    private var connectivityManager: ConnectivityManager? = null
+    private var networkCallback: ConnectivityManager.NetworkCallback? = null
+
+    enum class DrawerState {
+        IDLE,
+        OPEN_RECORDING,
+        BUFFER_CLOSING,
+        DISARMED
+    }
+
+    private var currentState = DrawerState.IDLE
     private var drawerOpenTime: Long = 0
     private var lastMovementTime: Long = 0
     private var segmentStartTime: Long = 0
     private var currentRecordingFile: File? = null
 
     // Dynamic Sensitivity (m/s²)
-    private var triggerThreshold = 1.5f
+    private var triggerThreshold = 1.15f
 
     // Live Stream state
     private var isLiveStreamActive = false
@@ -64,8 +77,8 @@ class DrawerMonitorService : Service(), SensorEventListener {
     private val gravity = FloatArray(3)
     private var isGravityInitialized = false
     private var consecutiveMotionSamples = 0
-    private val REQUIRED_MOTION_SAMPLES = 3 // ~300ms sustained pull required to avoid fake bumps
-    private val STILLNESS_THRESHOLD = 0.30f // m/s² threshold below which is stationary
+    private val REQUIRED_MOTION_SAMPLES = 2 // ~40ms sustained slide required to avoid fake bumps
+    private val STILLNESS_THRESHOLD = 0.35f // m/s² threshold below which is stationary
     private val CLOSE_STILLNESS_DURATION_MS = 2500L // 2.5s of stillness = closed
     private val MIN_RECORDING_DURATION_MS = 8000L // Minimum 8 seconds recording to capture short 2-3s openings fully
 
@@ -92,6 +105,7 @@ class DrawerMonitorService : Service(), SensorEventListener {
             loadPreferences()
             initSignaling()
             initSensors()
+            initNetworkMonitoring()
         } catch (e: Exception) {
             Log.e(tag, "Fatal error initializing DrawerMonitorService: ${e.message}", e)
         }
@@ -110,8 +124,8 @@ class DrawerMonitorService : Service(), SensorEventListener {
     private fun loadPreferences() {
         val prefs = getSharedPreferences(AppConstants.PREFS_NAME, Context.MODE_PRIVATE)
         val sensitivityProgress = prefs.getInt(AppConstants.KEY_SENSITIVITY, 15)
-        // Maps 1..30 slider to 0.5f .. 3.5f threshold
-        triggerThreshold = 0.5f + (sensitivityProgress / 10.0f)
+        // Maps 1..30 slider to 0.45f .. 1.9f threshold (default 15 -> 1.15 m/s²)
+        triggerThreshold = 0.40f + (sensitivityProgress / 20.0f)
     }
 
     private fun initSignaling() {
@@ -122,6 +136,29 @@ class DrawerMonitorService : Service(), SensorEventListener {
             handleRemoteCommand(json)
         }
         signalingClient?.connect()
+    }
+
+    private fun initNetworkMonitoring() {
+        try {
+            connectivityManager = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            val request = NetworkRequest.Builder()
+                .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                .build()
+            networkCallback = object : ConnectivityManager.NetworkCallback() {
+                override fun onAvailable(network: Network) {
+                    Log.i(tag, "Internet connection restored! Draining offline video pool to Telegram...")
+                    serviceScope.launch {
+                        val prefs = getSharedPreferences(AppConstants.PREFS_NAME, Context.MODE_PRIVATE)
+                        val autoDelete = prefs.getBoolean(AppConstants.KEY_AUTO_DELETE_LOCAL, true)
+                        val drained = telegramUploader.drainOfflinePool(autoDelete)
+                        Log.i(tag, "Drained $drained pending offline videos to Telegram Cloud.")
+                    }
+                }
+            }
+            connectivityManager?.registerNetworkCallback(request, networkCallback!!)
+        } catch (e: Exception) {
+            Log.e(tag, "Error registering network callback: ${e.message}")
+        }
     }
 
     private fun handleRemoteCommand(json: JsonObject) {
@@ -147,12 +184,10 @@ class DrawerMonitorService : Service(), SensorEventListener {
     }
 
     private fun disarmService() {
+        currentState = DrawerState.DISARMED
         isArmed = false
         stopLiveFeed()
-        if (isDrawerOpen) {
-            isDrawerOpen = false
-            cameraRecorder?.stopRecording()
-        }
+        cameraRecorder?.stopRecording()
         sensorManager.unregisterListener(this)
         consecutiveMotionSamples = 0
         Log.i(tag, "Drawer CCTV successfully DISARMED remotely.")
@@ -160,6 +195,7 @@ class DrawerMonitorService : Service(), SensorEventListener {
     }
 
     private fun armService() {
+        currentState = DrawerState.IDLE
         isArmed = true
         isGravityInitialized = false
         consecutiveMotionSamples = 0
@@ -169,7 +205,6 @@ class DrawerMonitorService : Service(), SensorEventListener {
     }
 
     private fun initSensors() {
-        // Fallback to standard accelerometer with dynamic gravity isolation
         accelSensor = sensorManager.getDefaultSensor(Sensor.TYPE_LINEAR_ACCELERATION)
             ?: sensorManager.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)
 
@@ -181,7 +216,7 @@ class DrawerMonitorService : Service(), SensorEventListener {
 
     override fun onSensorChanged(event: SensorEvent?) {
         event ?: return
-        if (!isArmed) return
+        if (!isArmed || currentState == DrawerState.DISARMED) return
 
         // 1. Dynamic Gravity Filter: Strips Earth's 9.81 m/s² gravity from accelerometer
         val alpha = 0.85f
@@ -197,7 +232,7 @@ class DrawerMonitorService : Service(), SensorEventListener {
         gravity[1] = alpha * gravity[1] + (1 - alpha) * event.values[1]
         gravity[2] = alpha * gravity[2] + (1 - alpha) * event.values[2]
 
-        // True linear acceleration without gravity! (At rest = 0.00 m/s²)
+        // True linear acceleration without gravity (At rest = 0.00 m/s²)
         val linearX = event.values[0] - gravity[0]
         val linearY = event.values[1] - gravity[1]
         val linearZ = event.values[2] - gravity[2]
@@ -205,44 +240,58 @@ class DrawerMonitorService : Service(), SensorEventListener {
 
         val now = System.currentTimeMillis()
 
-        if (!isDrawerOpen) {
-            // DRAWER IS CLOSED: Detect real horizontal drawer sliding motion
-            if (linearAccel > triggerThreshold) {
-                consecutiveMotionSamples++
-                // Require sustained movement across 3 samples (~300ms) to discard knocks/table bumps
-                if (consecutiveMotionSamples >= REQUIRED_MOTION_SAMPLES) {
-                    consecutiveMotionSamples = 0
-                    onDrawerOpened()
-                }
-            } else {
-                if (consecutiveMotionSamples > 0) {
-                    consecutiveMotionSamples--
-                }
-            }
-        } else {
-            // DRAWER IS OPEN: Track physical movement vs stillness
-            if (linearAccel > STILLNESS_THRESHOLD) {
-                lastMovementTime = now
-            } else {
-                // If drawer has been stationary for 2.5 seconds, drawer has settled / closed!
-                if (now - lastMovementTime > CLOSE_STILLNESS_DURATION_MS) {
-                    onDrawerClosed()
-                    return
+        when (currentState) {
+            DrawerState.IDLE -> {
+                // DRAWER IS CLOSED: Detect real horizontal drawer sliding motion
+                if (linearAccel > triggerThreshold) {
+                    consecutiveMotionSamples++
+                    // Require sustained movement across 2 samples (~40ms) to discard micro-vibrations
+                    if (consecutiveMotionSamples >= REQUIRED_MOTION_SAMPLES) {
+                        consecutiveMotionSamples = 0
+                        onDrawerOpened()
+                    }
+                } else {
+                    if (consecutiveMotionSamples > 0) {
+                        consecutiveMotionSamples--
+                    }
                 }
             }
 
-            // Continuous Open Safeguard: If open > 120s, segment clip to Telegram Cloud and continue
-            if (now - segmentStartTime > 120_000) {
-                rotateRecordingSegment()
+            DrawerState.OPEN_RECORDING -> {
+                // DRAWER IS OPEN: Track physical movement vs stillness
+                if (linearAccel > STILLNESS_THRESHOLD) {
+                    lastMovementTime = now
+                } else {
+                    // If drawer has been stationary for 2.5 seconds, drawer has settled / closed!
+                    if (now - lastMovementTime > CLOSE_STILLNESS_DURATION_MS) {
+                        onDrawerClosed()
+                        return
+                    }
+                }
+
+                // Continuous Open Safeguard: If open > 120s, segment clip to Telegram Cloud and continue
+                if (now - segmentStartTime > 120_000) {
+                    rotateRecordingSegment()
+                }
+            }
+
+            DrawerState.BUFFER_CLOSING -> {
+                // Currently buffering remaining seconds before finalizing close. Do not re-enter onDrawerClosed!
+            }
+
+            DrawerState.DISARMED -> {
+                // Ignored
             }
         }
     }
 
     private fun onDrawerOpened() {
+        if (currentState != DrawerState.IDLE) return
+        currentState = DrawerState.OPEN_RECORDING
+
         if (isLiveStreamActive) {
             stopLiveFeed()
         }
-        isDrawerOpen = true
         drawerOpenTime = System.currentTimeMillis()
         segmentStartTime = drawerOpenTime
         lastMovementTime = drawerOpenTime
@@ -280,6 +329,9 @@ class DrawerMonitorService : Service(), SensorEventListener {
     }
 
     private fun onDrawerClosed() {
+        if (currentState != DrawerState.OPEN_RECORDING) return
+        currentState = DrawerState.BUFFER_CLOSING
+
         val closeTime = System.currentTimeMillis()
         val durationSoFar = closeTime - drawerOpenTime
 
@@ -299,7 +351,6 @@ class DrawerMonitorService : Service(), SensorEventListener {
 
     private fun finalizeDrawerClose(finalCloseTime: Long) {
         val durationSeconds = ((finalCloseTime - drawerOpenTime) / 1000).coerceAtLeast(1)
-        isDrawerOpen = false
 
         Log.d(tag, "🔒 DRAWER CLOSED FINALIZED! Total duration: ${durationSeconds}s. Saving clip...")
 
@@ -313,6 +364,8 @@ class DrawerMonitorService : Service(), SensorEventListener {
         if (savedFile != null) {
             uploadToCloudAsync(savedFile, durationSeconds)
         }
+
+        currentState = DrawerState.IDLE
     }
 
     private fun uploadToCloudAsync(file: File, durationSeconds: Long) {
@@ -330,7 +383,7 @@ class DrawerMonitorService : Service(), SensorEventListener {
     }
 
     private fun startLiveFeed() {
-        if (isLiveStreamActive || isDrawerOpen || cameraRecorder?.isCurrentlyRecording == true) {
+        if (isLiveStreamActive || currentState != DrawerState.IDLE || cameraRecorder?.isCurrentlyRecording == true) {
             Log.w(tag, "Cannot start live feed: drawer is active or recording is in progress")
             return
         }
@@ -385,10 +438,18 @@ class DrawerMonitorService : Service(), SensorEventListener {
     }
 
     override fun onDestroy() {
+        currentState = DrawerState.DISARMED
         isArmed = false
-        isDrawerOpen = false
         isLiveStreamActive = false
         sensorManager.unregisterListener(this)
+        try {
+            networkCallback?.let { connectivityManager?.unregisterNetworkCallback(it) }
+        } catch (e: Exception) {}
+
+        try {
+            signalingClient?.sendMonitoringStopped("Drawer Camera service stopped or monitoring closed")
+        } catch (e: Exception) {}
+
         liveBroadcaster?.stopStreaming()
         cameraRecorder?.stopRecording()
         signalingClient?.disconnect()

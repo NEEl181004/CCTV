@@ -118,8 +118,10 @@ class SilentCameraRecorder(private val context: Context) {
         }
     }
 
+    @Synchronized
     fun stopRecording(): File? {
         if (!isRecording) return null
+        isRecording = false
 
         try {
             captureSession?.stopRepeating()
@@ -127,7 +129,11 @@ class SilentCameraRecorder(private val context: Context) {
             captureSession?.close()
             captureSession = null
 
-            mediaRecorder?.stop()
+            try {
+                mediaRecorder?.stop()
+            } catch (e: Exception) {
+                Log.w(tag, "MediaRecorder stop warning: ${e.message}")
+            }
             mediaRecorder?.reset()
             mediaRecorder?.release()
             mediaRecorder = null
@@ -135,7 +141,6 @@ class SilentCameraRecorder(private val context: Context) {
             cameraDevice?.close()
             cameraDevice = null
 
-            isRecording = false
             stopBackgroundThread()
 
             Log.d(tag, "Silent recording saved: ${currentOutputFile?.absolutePath}")

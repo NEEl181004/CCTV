@@ -73,6 +73,12 @@
             android:exported="false"
             tools:targetApi="29" />
 
+        <!-- Viewer Background Alert Service (Heads-up push notifications like Snapchat) -->
+        <service
+            android:name=".viewer.ViewerNotificationService"
+            android:enabled="true"
+            android:exported="false" />
+
         <!-- FileProvider for Seamless GitHub Releases Auto-Update -->
         <provider
             android:name="androidx.core.content.FileProvider"
