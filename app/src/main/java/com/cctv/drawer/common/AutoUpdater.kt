@@ -1,30 +1,38 @@
 package com.cctv.drawer.common
 
-import android.app.DownloadManager
-import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
-import android.content.IntentFilter
 import android.net.Uri
-import android.os.Build
-import android.os.Environment
+import android.os.Handler
+import android.os.Looper
 import android.widget.Toast
 import androidx.core.content.FileProvider
 import com.google.gson.JsonObject
 import com.google.gson.JsonParser
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.File
+import java.io.FileOutputStream
+import java.util.concurrent.TimeUnit
 
 /**
  * Handles seamless in-app auto-updates from GitHub Releases.
- * Eliminates the need to uninstall and manually sideload APKs.
+ * Uses direct OkHttp streaming with 302 redirect support to prevent corrupted/0-byte downloads.
  */
 class AutoUpdater(private val context: Context) {
 
-    private val httpClient = OkHttpClient()
+    private val httpClient = OkHttpClient.Builder()
+        .followRedirects(true)
+        .followSslRedirects(true)
+        .connectTimeout(30, TimeUnit.SECONDS)
+        .readTimeout(60, TimeUnit.SECONDS)
+        .build()
+
+    private val mainHandler = Handler(Looper.getMainLooper())
 
     data class ReleaseInfo(
         val tagName: String,
@@ -37,6 +45,7 @@ class AutoUpdater(private val context: Context) {
             val request = Request.Builder()
                 .url(AppConstants.GITHUB_API_URL)
                 .header("Accept", "application/vnd.github.v3+json")
+                .header("User-Agent", "DrawerCCTV-Android")
                 .build()
 
             val response = httpClient.newCall(request).execute()
@@ -46,7 +55,7 @@ class AutoUpdater(private val context: Context) {
             val root = JsonParser.parseString(jsonString).asJsonObject
 
             val tagName = root.get("tag_name")?.asString ?: return@withContext null
-            val body = root.get("body")?.asString ?: "Bug fixes and improvements"
+            val body = root.get("body")?.asString ?: "Bug fixes and performance improvements"
 
             // Locate the .apk asset
             var apkUrl: String? = null
@@ -72,54 +81,62 @@ class AutoUpdater(private val context: Context) {
     }
 
     fun downloadAndInstallApk(apkUrl: String, tagName: String) {
-        try {
-            val destinationFile = File(
-                context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS),
-                "DrawerCCTV-$tagName.apk"
-            )
-            if (destinationFile.exists()) {
-                destinationFile.delete()
-            }
+        Toast.makeText(context, "Downloading update in background... Please wait.", Toast.LENGTH_SHORT).show()
 
-            val request = DownloadManager.Request(Uri.parse(apkUrl))
-                .setTitle("Downloading Drawer CCTV $tagName")
-                .setDescription("Preparing automatic update...")
-                .setDestinationUri(Uri.fromFile(destinationFile))
-                .setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
-                .setAllowedOverMetered(true)
-                .setAllowedOverRoaming(true)
+        CoroutineScope(Dispatchers.IO).launch {
+            try {
+                // Use cacheDir which is mapped to <cache-path> in file_paths.xml
+                val destinationFile = File(context.cacheDir, "DrawerCCTV-$tagName.apk")
+                if (destinationFile.exists()) {
+                    destinationFile.delete()
+                }
 
-            val downloadManager = context.getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
-            val downloadId = downloadManager.enqueue(request)
+                val request = Request.Builder()
+                    .url(apkUrl)
+                    .header("User-Agent", "DrawerCCTV-Android")
+                    .build()
 
-            // Register receiver to trigger installer when download completes
-            val onCompleteReceiver = object : BroadcastReceiver() {
-                override fun onReceive(ctxt: Context?, intent: Intent?) {
-                    val id = intent?.getLongExtra(DownloadManager.EXTRA_DOWNLOAD_ID, -1)
-                    if (id == downloadId) {
-                        launchInstaller(destinationFile)
-                        context.unregisterReceiver(this)
+                val response = httpClient.newCall(request).execute()
+                if (!response.isSuccessful) {
+                    showToast("Download failed: HTTP ${response.code}")
+                    return@launch
+                }
+
+                val body = response.body
+                if (body == null) {
+                    showToast("Download failed: empty response body")
+                    return@launch
+                }
+
+                // Stream directly to file
+                body.byteStream().use { input ->
+                    FileOutputStream(destinationFile).use { output ->
+                        val buffer = ByteArray(16384)
+                        var bytesRead: Int
+                        while (input.read(buffer).also { bytesRead = it } != -1) {
+                            output.write(buffer, 0, bytesRead)
+                        }
+                        output.flush()
                     }
                 }
-            }
 
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                context.registerReceiver(
-                    onCompleteReceiver,
-                    IntentFilter(DownloadManager.ACTION_DOWNLOAD_COMPLETE),
-                    Context.RECEIVER_NOT_EXPORTED
-                )
-            } else {
-                context.registerReceiver(
-                    onCompleteReceiver,
-                    IntentFilter(DownloadManager.ACTION_DOWNLOAD_COMPLETE)
-                )
-            }
+                val fileSize = destinationFile.length()
+                // Valid APK must be larger than 1MB (corrupt/HTML redirects are < 10KB)
+                if (fileSize < 1_000_000) {
+                    showToast("Downloaded APK corrupted or incomplete ($fileSize bytes)")
+                    destinationFile.delete()
+                    return@launch
+                }
 
-            Toast.makeText(context, "Update download started in background...", Toast.LENGTH_SHORT).show()
-        } catch (e: Exception) {
-            e.printStackTrace()
-            Toast.makeText(context, "Update failed: ${e.message}", Toast.LENGTH_LONG).show()
+                showToast("Download complete (${String.format("%.1f", fileSize / (1024.0 * 1024.0))} MB). Opening installer...")
+                mainHandler.post {
+                    launchInstaller(destinationFile)
+                }
+
+            } catch (e: Exception) {
+                e.printStackTrace()
+                showToast("Update error: ${e.message}")
+            }
         }
     }
 
@@ -133,12 +150,19 @@ class AutoUpdater(private val context: Context) {
 
             val installIntent = Intent(Intent.ACTION_VIEW).apply {
                 setDataAndType(apkUri, "application/vnd.android.package-archive")
-                flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION
+                flags = Intent.FLAG_ACTIVITY_NEW_TASK or
+                        Intent.FLAG_GRANT_READ_URI_PERMISSION
             }
             context.startActivity(installIntent)
         } catch (e: Exception) {
             e.printStackTrace()
-            Toast.makeText(context, "Failed to launch installer: ${e.message}", Toast.LENGTH_LONG).show()
+            showToast("Failed to launch package installer: ${e.message}")
+        }
+    }
+
+    private fun showToast(msg: String) {
+        mainHandler.post {
+            Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
         }
     }
 }
