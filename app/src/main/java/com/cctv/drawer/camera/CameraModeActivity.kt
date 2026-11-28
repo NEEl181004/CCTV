@@ -12,9 +12,12 @@ import android.widget.SeekBar
 import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.lifecycleScope
 import com.cctv.drawer.R
+import com.cctv.drawer.cloud.TelegramCloudUploader
 import com.cctv.drawer.common.AppConstants
 import com.cctv.drawer.databinding.ActivityCameraBinding
+import kotlinx.coroutines.launch
 
 class CameraModeActivity : AppCompatActivity() {
 
@@ -35,9 +38,22 @@ class CameraModeActivity : AppCompatActivity() {
         val sensitivity = prefs.getInt(AppConstants.KEY_SENSITIVITY, 15)
         binding.seekSensitivity.progress = sensitivity
         updateSensitivityLabel(sensitivity)
+
+        binding.etTelegramBotToken.setText(prefs.getString(AppConstants.KEY_TELEGRAM_BOT_TOKEN, ""))
+        binding.etTelegramChatId.setText(prefs.getString(AppConstants.KEY_TELEGRAM_CHAT_ID, ""))
+        binding.cbAutoDeleteLocal.isChecked = prefs.getBoolean(AppConstants.KEY_AUTO_DELETE_LOCAL, true)
     }
 
     private fun setupListeners() {
+        binding.btnSaveAndTestTelegram.setOnClickListener {
+            saveTelegramConfig()
+            testTelegramConnection()
+        }
+
+        binding.cbAutoDeleteLocal.setOnCheckedChangeListener { _, isChecked ->
+            val prefs = getSharedPreferences(AppConstants.PREFS_NAME, Context.MODE_PRIVATE)
+            prefs.edit().putBoolean(AppConstants.KEY_AUTO_DELETE_LOCAL, isChecked).apply()
+        }
         binding.seekSensitivity.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
             override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
                 updateSensitivityLabel(progress)
@@ -63,6 +79,29 @@ class CameraModeActivity : AppCompatActivity() {
         binding.btnBlackScreen.setOnClickListener {
             // Screen to true black covert overlay
             enterBlackScreenMode()
+        }
+    }
+
+    private fun saveTelegramConfig() {
+        val token = binding.etTelegramBotToken.text.toString().trim()
+        val chatId = binding.etTelegramChatId.text.toString().trim()
+        val prefs = getSharedPreferences(AppConstants.PREFS_NAME, Context.MODE_PRIVATE)
+        prefs.edit()
+            .putString(AppConstants.KEY_TELEGRAM_BOT_TOKEN, token)
+            .putString(AppConstants.KEY_TELEGRAM_CHAT_ID, chatId)
+            .apply()
+    }
+
+    private fun testTelegramConnection() {
+        Toast.makeText(this, "Testing Telegram connection...", Toast.LENGTH_SHORT).show()
+        val uploader = TelegramCloudUploader(this)
+        lifecycleScope.launch {
+            val result = uploader.sendTestMessage()
+            if (result.first) {
+                Toast.makeText(this@CameraModeActivity, "✅ ${result.second}", Toast.LENGTH_LONG).show()
+            } else {
+                Toast.makeText(this@CameraModeActivity, "❌ ${result.second}", Toast.LENGTH_LONG).show()
+            }
         }
     }
 

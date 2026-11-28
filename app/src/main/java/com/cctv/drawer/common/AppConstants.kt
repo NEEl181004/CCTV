@@ -7,6 +7,11 @@ object AppConstants {
     const val KEY_SENSITIVITY = "sensor_sensitivity"
     const val KEY_SECURITY_PIN = "security_pin"
 
+    // Cloud Storage (Telegram Unlimited Cloud)
+    const val KEY_TELEGRAM_BOT_TOKEN = "telegram_bot_token"
+    const val KEY_TELEGRAM_CHAT_ID = "telegram_chat_id"
+    const val KEY_AUTO_DELETE_LOCAL = "auto_delete_local"
+
     const val ROLE_CAMERA = "camera"
     const val ROLE_VIEWER = "viewer"
 

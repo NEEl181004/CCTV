@@ -14,9 +14,13 @@ import android.util.Log
 import androidx.core.app.NotificationCompat
 import com.cctv.drawer.MainActivity
 import com.cctv.drawer.R
+import com.cctv.drawer.cloud.TelegramCloudUploader
 import com.cctv.drawer.common.AppConstants
 import com.cctv.drawer.signaling.SignalingClient
 import com.google.gson.JsonObject
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import java.io.File
 import kotlin.math.sqrt
 
@@ -38,11 +42,14 @@ class DrawerMonitorService : Service(), SensorEventListener {
 
     private var signalingClient: SignalingClient? = null
     private var cameraRecorder: SilentCameraRecorder? = null
+    private lateinit var telegramUploader: TelegramCloudUploader
+    private val serviceScope = CoroutineScope(Dispatchers.IO)
 
     // Drawer State Tracking
     private var isDrawerOpen = false
     private var drawerOpenTime: Long = 0
     private var lastMovementTime: Long = 0
+    private var segmentStartTime: Long = 0
     private var currentRecordingFile: File? = null
 
     // Dynamic Sensitivity (m/s²)
@@ -55,6 +62,7 @@ class DrawerMonitorService : Service(), SensorEventListener {
         super.onCreate()
         sensorManager = getSystemService(Context.SENSOR_SERVICE) as SensorManager
         cameraRecorder = SilentCameraRecorder(this)
+        telegramUploader = TelegramCloudUploader(this)
 
         // Acquire partial wake lock to allow sensor processing while screen is OFF
         val powerManager = getSystemService(Context.POWER_SERVICE) as PowerManager
@@ -128,14 +136,21 @@ class DrawerMonitorService : Service(), SensorEventListener {
                 onDrawerOpened()
             }
         } else {
+            val now = System.currentTimeMillis()
             // Drawer is currently open; track stillness to detect when it closes
             if (magnitude > 0.8f) {
-                lastMovementTime = System.currentTimeMillis()
+                lastMovementTime = now
             } else {
                 // If drawer has been stationary for 3.5 seconds, consider it closed
-                if (System.currentTimeMillis() - lastMovementTime > 3500) {
+                if (now - lastMovementTime > 3500) {
                     onDrawerClosed()
+                    return
                 }
+            }
+
+            // Continuous Open Safeguard: If open > 120s, chunk segment to Telegram Cloud and continue
+            if (now - segmentStartTime > 120_000) {
+                rotateRecordingSegment()
             }
         }
     }
@@ -143,6 +158,7 @@ class DrawerMonitorService : Service(), SensorEventListener {
     private fun onDrawerOpened() {
         isDrawerOpen = true
         drawerOpenTime = System.currentTimeMillis()
+        segmentStartTime = drawerOpenTime
         lastMovementTime = drawerOpenTime
 
         Log.d(tag, "🚨 DRAWER OPENED DETECTED! Initiating silent recording and alert...")
@@ -161,6 +177,22 @@ class DrawerMonitorService : Service(), SensorEventListener {
         )
     }
 
+    private fun rotateRecordingSegment() {
+        Log.i(tag, "Drawer kept open > 2 min. Segmenting clip and uploading to cloud...")
+        segmentStartTime = System.currentTimeMillis()
+
+        val completedSegment = cameraRecorder?.stopRecording()
+        if (completedSegment != null) {
+            uploadToCloudAsync(completedSegment, 120)
+        }
+
+        // Seamlessly continue recording next segment
+        cameraRecorder?.startRecording(
+            onStarted = { file -> currentRecordingFile = file },
+            onError = { err -> Log.e(tag, "Error continuing segment: $err") }
+        )
+    }
+
     private fun onDrawerClosed() {
         val closeTime = System.currentTimeMillis()
         val durationSeconds = (closeTime - drawerOpenTime) / 1000
@@ -173,6 +205,25 @@ class DrawerMonitorService : Service(), SensorEventListener {
 
         // 2. Send instant closing alert to Viewer phone
         signalingClient?.sendDrawerClosed(closeTime, durationSeconds, savedFile?.absolutePath)
+
+        // 3. Upload to Free Telegram Cloud and auto-delete locally
+        if (savedFile != null) {
+            uploadToCloudAsync(savedFile, durationSeconds)
+        }
+    }
+
+    private fun uploadToCloudAsync(file: File, durationSeconds: Long) {
+        if (!telegramUploader.isConfigured()) {
+            Log.d(tag, "Telegram Cloud not configured; keeping clip locally.")
+            return
+        }
+
+        serviceScope.launch {
+            val prefs = getSharedPreferences(AppConstants.PREFS_NAME, Context.MODE_PRIVATE)
+            val autoDelete = prefs.getBoolean(AppConstants.KEY_AUTO_DELETE_LOCAL, true)
+            val result = telegramUploader.uploadVideo(file, durationSeconds, autoDeleteLocal = autoDelete)
+            Log.i(tag, "Telegram upload result: ${result.second}")
+        }
     }
 
     private fun startLiveFeed() {
