@@ -20,9 +20,9 @@ object AppConstants {
     const val TOPIC_STREAM = "/stream"        // signaling data for WebRTC / live frames
 
     // GitHub Releases Repository for Auto-Updates
-    const val GITHUB_REPO_OWNER = "drawer-cctv"
-    const val GITHUB_REPO_NAME = "drawer-cctv-android"
-    const val GITHUB_API_URL = "https://api.github.com/repos/drawer-cctv/drawer-cctv-android/releases/latest"
+    const val GITHUB_REPO_OWNER = "NEEl181004"
+    const val GITHUB_REPO_NAME = "CCTV"
+    const val GITHUB_API_URL = "https://api.github.com/repos/NEEl181004/CCTV/releases/latest"
 
     // Actions & Notifications
     const val ACTION_START_MONITOR = "com.cctv.drawer.ACTION_START_MONITOR"
