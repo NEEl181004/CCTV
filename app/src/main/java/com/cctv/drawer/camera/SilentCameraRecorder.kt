@@ -92,6 +92,24 @@ class SilentCameraRecorder(private val context: Context) {
                 // Ensure flash is strictly off for covert operation
                 set(CaptureRequest.FLASH_MODE, CaptureRequest.FLASH_MODE_OFF)
                 set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO)
+
+                // Enforce Ultra-Wide Angle lens and widest field of view
+                try {
+                    val cameraManager = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
+                    val characteristics = cameraManager.getCameraCharacteristics(camera.id)
+                    val focalLengths = characteristics.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)
+                    if (focalLengths != null && focalLengths.isNotEmpty()) {
+                        set(CaptureRequest.LENS_FOCAL_LENGTH, focalLengths.minOrNull() ?: focalLengths[0])
+                    }
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                        val zoomRange = characteristics.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE)
+                        if (zoomRange != null) {
+                            set(CaptureRequest.CONTROL_ZOOM_RATIO, zoomRange.lower)
+                        }
+                    }
+                } catch (e: Exception) {
+                    Log.w(tag, "Failed to apply ultra-wide settings: ${e.message}")
+                }
             }
 
             camera.createCaptureSession(surfaces, object : CameraCaptureSession.StateCallback() {
@@ -163,28 +181,40 @@ class SilentCameraRecorder(private val context: Context) {
             setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
             setOutputFile(outputFile.absolutePath)
 
-            // Optimized for Samsung Galaxy A7 (Exynos 7580) with 16GB Storage Constraint
+            // Optimized Compressed H.264: ~7MB per min, ~35MB per 5-min segment
             setVideoEncoder(MediaRecorder.VideoEncoder.H264)
             setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
-            setVideoEncodingBitRate(1_800_000) // 1.8 Mbps (~13 MB per minute; ~4.5 MB per drawer opening)
+            setVideoEncodingBitRate(950_000) // 950 Kbps (50%+ bandwidth & storage reduction)
             setVideoFrameRate(24)
             setVideoSize(1280, 720) // 720p HD
-            setAudioEncodingBitRate(64_000)
-            setAudioSamplingRate(44100)
+            setAudioEncodingBitRate(48_000)
+            setAudioSamplingRate(22050)
 
             prepare()
         }
     }
 
     private fun getBackFacingCameraId(cameraManager: CameraManager): String? {
+        var widestCameraId: String? = null
+        var minFocalLength = Float.MAX_VALUE
+
         for (id in cameraManager.cameraIdList) {
-            val characteristics = cameraManager.getCameraCharacteristics(id)
-            val facing = characteristics.get(CameraCharacteristics.LENS_FACING)
-            if (facing == CameraCharacteristics.LENS_FACING_BACK) {
-                return id
+            try {
+                val characteristics = cameraManager.getCameraCharacteristics(id)
+                val facing = characteristics.get(CameraCharacteristics.LENS_FACING)
+                if (facing == CameraCharacteristics.LENS_FACING_BACK) {
+                    val focalLengths = characteristics.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)
+                    val minFocal = focalLengths?.minOrNull() ?: Float.MAX_VALUE
+                    if (minFocal < minFocalLength) {
+                        minFocalLength = minFocal
+                        widestCameraId = id
+                    }
+                }
+            } catch (e: Exception) {
+                Log.w(tag, "Error inspecting camera $id: ${e.message}")
             }
         }
-        return cameraManager.cameraIdList.firstOrNull()
+        return widestCameraId ?: cameraManager.cameraIdList.firstOrNull()
     }
 
     private fun createOutputFile(): File {

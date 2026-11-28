@@ -31,10 +31,8 @@ import kotlin.math.sqrt
 /**
  * Ultra-Low-Power Drawer Monitor Foreground Service:
  * Stays alive with screen OFF via PARTIAL_WAKE_LOCK while drawing only 2-5mA.
- * Listens to linear acceleration along the drawer axis.
- * Immediately notifies the Viewer and records when the drawer opens;
- * saves clip and notifies when closed.
- * Also handles on-demand live feed wake commands when the drawer is closed.
+ * Accurately detects drawer opening and closing using sensor fusion (accelerometer + ambient light).
+ * Records continuous footage while the drawer is open, segmenting long events into 5-minute clips.
  */
 class DrawerMonitorService : Service(), SensorEventListener {
 
@@ -42,6 +40,7 @@ class DrawerMonitorService : Service(), SensorEventListener {
 
     private lateinit var sensorManager: SensorManager
     private var accelSensor: Sensor? = null
+    private var lightSensor: Sensor? = null
     private var wakeLock: PowerManager.WakeLock? = null
 
     private var signalingClient: SignalingClient? = null
@@ -62,25 +61,36 @@ class DrawerMonitorService : Service(), SensorEventListener {
 
     private var currentState = DrawerState.IDLE
     private var drawerOpenTime: Long = 0
-    private var lastMovementTime: Long = 0
     private var segmentStartTime: Long = 0
     private var currentRecordingFile: File? = null
 
-    // Dynamic Sensitivity (m/s²)
+    // Motion Detection Thresholds
     private var triggerThreshold = 1.15f
+    private val STILLNESS_THRESHOLD = 0.35f
+    private val CLOSING_MOTION_THRESHOLD = 0.95f
+    private val REQUIRED_MOTION_SAMPLES = 2
+
+    // Timing & Segmentation
+    private val SEGMENT_DURATION_MS = 300_000L // 5-minute segments for long openings
+    private val MIN_OPEN_STABILIZE_MS = 3_000L // 3s opening grace period
+    private val CLOSE_STILLNESS_DURATION_MS = 2_500L // 2.5s stillness AFTER closing motion
+    private val MIN_RECORDING_DURATION_MS = 8_000L // Minimum 8 seconds total clip duration
+
+    // Closing detection tracking
+    private var hasClosingMotionStarted = false
+    private var closingMotionTime: Long = 0
+
+    // Ambient Light Sensor Tracking
+    private var maxLuxObserved = 0f
 
     // Live Stream state
     private var isLiveStreamActive = false
     private var isArmed = true
 
-    // High-Accuracy Motion Detection (Filters out Earth's 9.81 m/s² gravity and false knocks)
+    // Dynamic Gravity Filter
     private val gravity = FloatArray(3)
     private var isGravityInitialized = false
     private var consecutiveMotionSamples = 0
-    private val REQUIRED_MOTION_SAMPLES = 2 // ~40ms sustained slide required to avoid fake bumps
-    private val STILLNESS_THRESHOLD = 0.35f // m/s² threshold below which is stationary
-    private val CLOSE_STILLNESS_DURATION_MS = 2500L // 2.5s of stillness = closed
-    private val MIN_RECORDING_DURATION_MS = 8000L // Minimum 8 seconds recording to capture short 2-3s openings fully
 
     override fun onCreate() {
         super.onCreate()
@@ -92,11 +102,10 @@ class DrawerMonitorService : Service(), SensorEventListener {
                 signalingClient?.sendStreamFrame(jpegBytes)
             }
 
-            // Acquire partial wake lock to allow sensor processing while screen is OFF
             val powerManager = getSystemService(Context.POWER_SERVICE) as PowerManager
             wakeLock = powerManager.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "DrawerCCTV:MonitorWakeLock").apply {
                 setReferenceCounted(false)
-                acquire(24 * 60 * 60 * 1000L) // 24 hours safe timeout
+                acquire(24 * 60 * 60 * 1000L)
             }
 
             setupNotificationChannel()
@@ -143,7 +152,6 @@ class DrawerMonitorService : Service(), SensorEventListener {
     private fun loadPreferences() {
         val prefs = getSharedPreferences(AppConstants.PREFS_NAME, Context.MODE_PRIVATE)
         val sensitivityProgress = prefs.getInt(AppConstants.KEY_SENSITIVITY, 15)
-        // Maps 1..30 slider to 0.45f .. 1.9f threshold (default 15 -> 1.15 m/s²)
         triggerThreshold = 0.40f + (sensitivityProgress / 20.0f)
     }
 
@@ -209,6 +217,7 @@ class DrawerMonitorService : Service(), SensorEventListener {
         cameraRecorder?.stopRecording()
         sensorManager.unregisterListener(this)
         consecutiveMotionSamples = 0
+        hasClosingMotionStarted = false
         Log.i(tag, "Drawer CCTV successfully DISARMED remotely.")
         signalingClient?.sendDisarmedStatus()
     }
@@ -218,6 +227,8 @@ class DrawerMonitorService : Service(), SensorEventListener {
         isArmed = true
         isGravityInitialized = false
         consecutiveMotionSamples = 0
+        hasClosingMotionStarted = false
+        maxLuxObserved = 0f
         initSensors()
         Log.i(tag, "Drawer CCTV successfully ARMED remotely.")
         signalingClient?.sendArmedStatus()
@@ -228,8 +239,12 @@ class DrawerMonitorService : Service(), SensorEventListener {
             ?: sensorManager.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)
 
         accelSensor?.let {
-            // SENSOR_DELAY_GAME (~20ms rate) for immediate sub-50ms slide detection
             sensorManager.registerListener(this, it, SensorManager.SENSOR_DELAY_GAME)
+        }
+
+        lightSensor = sensorManager.getDefaultSensor(Sensor.TYPE_LIGHT)
+        lightSensor?.let {
+            sensorManager.registerListener(this, it, SensorManager.SENSOR_DELAY_NORMAL)
         }
     }
 
@@ -237,7 +252,27 @@ class DrawerMonitorService : Service(), SensorEventListener {
         event ?: return
         if (!isArmed || currentState == DrawerState.DISARMED) return
 
-        // 1. Dynamic Gravity Filter: Strips Earth's 9.81 m/s² gravity from accelerometer
+        val now = System.currentTimeMillis()
+
+        // Handle Ambient Light Sensor (Multi-Sensor Fusion)
+        if (event.sensor.type == Sensor.TYPE_LIGHT) {
+            val lux = event.values[0]
+            if (currentState == DrawerState.OPEN_RECORDING) {
+                if (lux > maxLuxObserved) {
+                    maxLuxObserved = lux
+                }
+                // If drawer opened in a lit room (> 3 lux) and suddenly drops to pitch dark (<= 0.5 lux),
+                // drawer was closed into the dark cabinet!
+                if (maxLuxObserved >= 3.0f && lux <= 0.5f && (now - drawerOpenTime >= MIN_OPEN_STABILIZE_MS)) {
+                    Log.d(tag, "Light sensor detected pitch darkness (drawer shut). Closing event confirmed.")
+                    hasClosingMotionStarted = true
+                    closingMotionTime = now - (CLOSE_STILLNESS_DURATION_MS - 500)
+                }
+            }
+            return
+        }
+
+        // Handle Accelerometer
         val alpha = 0.85f
         if (!isGravityInitialized) {
             gravity[0] = event.values[0]
@@ -251,56 +286,63 @@ class DrawerMonitorService : Service(), SensorEventListener {
         gravity[1] = alpha * gravity[1] + (1 - alpha) * event.values[1]
         gravity[2] = alpha * gravity[2] + (1 - alpha) * event.values[2]
 
-        // True linear acceleration without gravity (At rest = 0.00 m/s²)
         val linearX = event.values[0] - gravity[0]
         val linearY = event.values[1] - gravity[1]
         val linearZ = event.values[2] - gravity[2]
         val linearAccel = sqrt((linearX * linearX + linearY * linearY + linearZ * linearZ).toDouble()).toFloat()
 
-        val now = System.currentTimeMillis()
-
         when (currentState) {
             DrawerState.IDLE -> {
-                // DRAWER IS CLOSED: Detect real horizontal drawer sliding motion
+                // Closed drawer waiting for opening slide
                 if (linearAccel > triggerThreshold) {
                     consecutiveMotionSamples++
-                    // Require sustained movement across 2 samples (~40ms) to discard micro-vibrations
                     if (consecutiveMotionSamples >= REQUIRED_MOTION_SAMPLES) {
                         consecutiveMotionSamples = 0
                         onDrawerOpened()
                     }
                 } else {
-                    if (consecutiveMotionSamples > 0) {
-                        consecutiveMotionSamples--
-                    }
+                    if (consecutiveMotionSamples > 0) consecutiveMotionSamples--
                 }
             }
 
             DrawerState.OPEN_RECORDING -> {
-                // DRAWER IS OPEN: Track physical movement vs stillness
-                if (linearAccel > STILLNESS_THRESHOLD) {
-                    lastMovementTime = now
-                } else {
-                    // If drawer has been stationary for 2.5 seconds, drawer has settled / closed!
-                    if (now - lastMovementTime > CLOSE_STILLNESS_DURATION_MS) {
-                        onDrawerClosed()
-                        return
-                    }
+                // Continuous 5-minute segmentation rollover
+                if (now - segmentStartTime >= SEGMENT_DURATION_MS) {
+                    rotateRecordingSegment()
                 }
 
-                // Continuous Open Safeguard: If open > 120s, segment clip to Telegram Cloud and continue
-                if (now - segmentStartTime > 120_000) {
-                    rotateRecordingSegment()
+                // Grace period: ignore close triggers for first 3 seconds after opening
+                if (now - drawerOpenTime < MIN_OPEN_STABILIZE_MS) {
+                    return
+                }
+
+                // Accurate Closing Detection:
+                // Require an actual closing push/slam followed by stillness before closing
+                if (!hasClosingMotionStarted) {
+                    if (linearAccel > CLOSING_MOTION_THRESHOLD) {
+                        hasClosingMotionStarted = true
+                        closingMotionTime = now
+                        Log.d(tag, "Closing push/bump detected! Waiting for drawer to settle...")
+                    }
+                } else {
+                    if (linearAccel > STILLNESS_THRESHOLD) {
+                        // Still vibrating or moving during close
+                        closingMotionTime = now
+                    } else {
+                        // Settled and stationary after the closing push
+                        if (now - closingMotionTime >= CLOSE_STILLNESS_DURATION_MS) {
+                            onDrawerClosed()
+                            return
+                        }
+                    }
                 }
             }
 
             DrawerState.BUFFER_CLOSING -> {
-                // Currently buffering remaining seconds before finalizing close. Do not re-enter onDrawerClosed!
+                // Buffering closing segment; ignore sensor
             }
 
-            DrawerState.DISARMED -> {
-                // Ignored
-            }
+            DrawerState.DISARMED -> {}
         }
     }
 
@@ -313,11 +355,11 @@ class DrawerMonitorService : Service(), SensorEventListener {
         }
         drawerOpenTime = System.currentTimeMillis()
         segmentStartTime = drawerOpenTime
-        lastMovementTime = drawerOpenTime
+        hasClosingMotionStarted = false
+        maxLuxObserved = 0f
 
-        Log.d(tag, "🚨 DRAWER OPENED DETECTED! Initiating silent recording and alert...")
+        Log.d(tag, "🚨 DRAWER OPENED DETECTED! Initiating ultra-wide silent recording and alert...")
 
-        // 1. Start silent video recording immediately
         cameraRecorder?.startRecording(
             onStarted = { file ->
                 currentRecordingFile = file
@@ -327,20 +369,19 @@ class DrawerMonitorService : Service(), SensorEventListener {
             }
         )
 
-        // 2. Send instant alert to Viewer phone
         signalingClient?.sendDrawerOpened(drawerOpenTime)
     }
 
     private fun rotateRecordingSegment() {
-        Log.i(tag, "Drawer kept open > 2 min. Segmenting clip and uploading to cloud...")
+        Log.i(tag, "Drawer kept open >= 5 min. Segmenting 5-min clip and uploading to cloud...")
         segmentStartTime = System.currentTimeMillis()
 
         val completedSegment = cameraRecorder?.stopRecording()
         if (completedSegment != null) {
-            uploadToCloudAsync(completedSegment, 120)
+            uploadToCloudAsync(completedSegment, SEGMENT_DURATION_MS / 1000)
         }
 
-        // Seamlessly continue recording next segment
+        // Seamlessly continue recording next 5-minute segment
         cameraRecorder?.startRecording(
             onStarted = { file -> currentRecordingFile = file },
             onError = { err -> Log.e(tag, "Error continuing segment: $err") }
@@ -354,11 +395,9 @@ class DrawerMonitorService : Service(), SensorEventListener {
         val closeTime = System.currentTimeMillis()
         val durationSoFar = closeTime - drawerOpenTime
 
-        // Minimum recording buffer safeguard: If drawer closed in under 8s, continue recording
-        // to guarantee capturing the reach-in, closing motion, and intruder moving away
         if (durationSoFar < MIN_RECORDING_DURATION_MS) {
             val remainingMs = MIN_RECORDING_DURATION_MS - durationSoFar
-            Log.d(tag, "Drawer closed in ${durationSoFar}ms. Continuing buffer recording for ${remainingMs}ms...")
+            Log.d(tag, "Drawer closed quickly (${durationSoFar}ms). Buffering post-close for ${remainingMs}ms...")
             serviceScope.launch {
                 kotlinx.coroutines.delay(remainingMs)
                 finalizeDrawerClose(System.currentTimeMillis())
@@ -373,17 +412,15 @@ class DrawerMonitorService : Service(), SensorEventListener {
 
         Log.d(tag, "🔒 DRAWER CLOSED FINALIZED! Total duration: ${durationSeconds}s. Saving clip...")
 
-        // 1. Stop recording and save file
         val savedFile = cameraRecorder?.stopRecording()
-
-        // 2. Send instant closing alert to Viewer phone
         signalingClient?.sendDrawerClosed(finalCloseTime, durationSeconds, savedFile?.absolutePath)
 
-        // 3. Upload to Free Telegram Cloud and auto-delete locally
         if (savedFile != null) {
             uploadToCloudAsync(savedFile, durationSeconds)
         }
 
+        hasClosingMotionStarted = false
+        maxLuxObserved = 0f
         currentState = DrawerState.IDLE
     }
 

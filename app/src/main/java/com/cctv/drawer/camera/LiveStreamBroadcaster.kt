@@ -106,6 +106,24 @@ class LiveStreamBroadcaster(
                 set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
                 // Zero flash for covert streaming
                 set(CaptureRequest.FLASH_MODE, CaptureRequest.FLASH_MODE_OFF)
+
+                // Enforce ultra-wide angle
+                try {
+                    val cameraManager = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
+                    val characteristics = cameraManager.getCameraCharacteristics(camera.id)
+                    val focalLengths = characteristics.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)
+                    if (focalLengths != null && focalLengths.isNotEmpty()) {
+                        set(CaptureRequest.LENS_FOCAL_LENGTH, focalLengths.minOrNull() ?: focalLengths[0])
+                    }
+                    if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R) {
+                        val zoomRange = characteristics.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE)
+                        if (zoomRange != null) {
+                            set(CaptureRequest.CONTROL_ZOOM_RATIO, zoomRange.lower)
+                        }
+                    }
+                } catch (e: Exception) {
+                    Log.w(tag, "Failed to apply ultra-wide settings to live stream: ${e.message}")
+                }
             }
 
             camera.createCaptureSession(listOf(readerSurface), object : CameraCaptureSession.StateCallback() {
@@ -153,14 +171,26 @@ class LiveStreamBroadcaster(
     }
 
     private fun getBackFacingCameraId(cameraManager: CameraManager): String? {
+        var widestCameraId: String? = null
+        var minFocalLength = Float.MAX_VALUE
+
         for (id in cameraManager.cameraIdList) {
-            val characteristics = cameraManager.getCameraCharacteristics(id)
-            val facing = characteristics.get(CameraCharacteristics.LENS_FACING)
-            if (facing == CameraCharacteristics.LENS_FACING_BACK) {
-                return id
+            try {
+                val characteristics = cameraManager.getCameraCharacteristics(id)
+                val facing = characteristics.get(CameraCharacteristics.LENS_FACING)
+                if (facing == CameraCharacteristics.LENS_FACING_BACK) {
+                    val focalLengths = characteristics.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)
+                    val minFocal = focalLengths?.minOrNull() ?: Float.MAX_VALUE
+                    if (minFocal < minFocalLength) {
+                        minFocalLength = minFocal
+                        widestCameraId = id
+                    }
+                }
+            } catch (e: Exception) {
+                Log.w(tag, "Error inspecting camera $id: ${e.message}")
             }
         }
-        return cameraManager.cameraIdList.firstOrNull()
+        return widestCameraId ?: cameraManager.cameraIdList.firstOrNull()
     }
 
     private fun startBackgroundThread() {
