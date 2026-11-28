@@ -43,7 +43,11 @@ class ViewerNotificationService : Service() {
         super.onCreate()
         historyManager = HistoryManager(this)
         setupNotificationChannels()
-        startForeground(2001, buildServiceNotification())
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            startForeground(2001, buildServiceNotification(), android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+        } else {
+            startForeground(2001, buildServiceNotification())
+        }
         isRunning = true
         initSignaling()
     }

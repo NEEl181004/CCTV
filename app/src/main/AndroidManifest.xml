@@ -19,6 +19,7 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CAMERA" tools:targetApi="34" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" tools:targetApi="34" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" tools:targetApi="34" />
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
 
     <!-- Notifications & Biometrics -->
@@ -71,13 +72,16 @@
             android:name=".camera.DrawerMonitorService"
             android:enabled="true"
             android:exported="false"
-            tools:targetApi="29" />
+            android:foregroundServiceType="camera|microphone"
+            tools:targetApi="34" />
 
         <!-- Viewer Background Alert Service (Heads-up push notifications like Snapchat) -->
         <service
             android:name=".viewer.ViewerNotificationService"
             android:enabled="true"
-            android:exported="false" />
+            android:exported="false"
+            android:foregroundServiceType="dataSync"
+            tools:targetApi="34" />
 
         <!-- FileProvider for Seamless GitHub Releases Auto-Update -->
         <provider

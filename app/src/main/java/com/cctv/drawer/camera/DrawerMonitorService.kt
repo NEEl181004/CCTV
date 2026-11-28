@@ -100,7 +100,7 @@ class DrawerMonitorService : Service(), SensorEventListener {
             }
 
             setupNotificationChannel()
-            startForeground(1001, buildNotification("Drawer CCTV Armed - Ultra-Low Power Active"))
+            startForegroundServiceCompat()
 
             loadPreferences()
             initSignaling()
@@ -114,11 +114,30 @@ class DrawerMonitorService : Service(), SensorEventListener {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         try {
             setupNotificationChannel()
-            startForeground(1001, buildNotification("Drawer CCTV Armed - Ultra-Low Power Active"))
+            startForegroundServiceCompat()
         } catch (e: Exception) {
             Log.e(tag, "Error in onStartCommand: ${e.message}", e)
         }
         return START_STICKY
+    }
+
+    private fun startForegroundServiceCompat() {
+        val notification = buildNotification("Drawer CCTV Armed - Ultra-Low Power Active")
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            startForeground(
+                1001,
+                notification,
+                android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA or android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+            )
+        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            startForeground(
+                1001,
+                notification,
+                android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
+            )
+        } else {
+            startForeground(1001, notification)
+        }
     }
 
     private fun loadPreferences() {
