@@ -122,6 +122,7 @@ class ViewerModeActivity : AppCompatActivity() {
             binding.tvDrawerLiveBadge.text = "🛑 CAMERA DISARMED"
             binding.tvDrawerLiveBadge.setTextColor(ContextCompat.getColor(this, R.color.text_secondary))
             addLogEntry("🛑 Sent DISARM command to camera (Monitoring stopped)")
+            Toast.makeText(this, "Sent DISARM command to camera", Toast.LENGTH_SHORT).show()
         } else {
             signalingClient?.sendArmCommand()
             isCameraArmed = true
@@ -130,6 +131,7 @@ class ViewerModeActivity : AppCompatActivity() {
             binding.tvDrawerLiveBadge.text = "🔒 DRAWER CLOSED"
             binding.tvDrawerLiveBadge.setTextColor(ContextCompat.getColor(this, R.color.accent_green))
             addLogEntry("🛡️ Sent ARM command to camera (Monitoring resumed)")
+            Toast.makeText(this, "Sent ARM command to camera", Toast.LENGTH_SHORT).show()
         }
     }
 

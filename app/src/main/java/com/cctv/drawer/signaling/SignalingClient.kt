@@ -196,9 +196,33 @@ class SignalingClient(
     private fun publish(topic: String, json: JsonObject) {
         scope.launch {
             try {
+                val isCommand = topic.endsWith(AppConstants.TOPIC_COMMAND)
+                val payload = json.toString().toByteArray()
+
                 if (mqttClient?.isConnected == true) {
-                    val message = MqttMessage(json.toString().toByteArray()).apply { qos = 1 }
+                    val message = MqttMessage(payload).apply {
+                        qos = 1
+                        isRetained = isCommand
+                    }
                     mqttClient?.publish(topic, message)
+                    Log.d(tag, "Successfully published to $topic: $json")
+                } else {
+                    Log.w(tag, "MQTT client not yet connected for $topic, awaiting connection...")
+                    var attempts = 0
+                    while (attempts < 20 && mqttClient?.isConnected != true) {
+                        kotlinx.coroutines.delay(200)
+                        attempts++
+                    }
+                    if (mqttClient?.isConnected == true) {
+                        val message = MqttMessage(payload).apply {
+                            qos = 1
+                            isRetained = isCommand
+                        }
+                        mqttClient?.publish(topic, message)
+                        Log.d(tag, "Successfully published after connection to $topic: $json")
+                    } else {
+                        Log.e(tag, "Failed to publish to $topic: MQTT client still not connected")
+                    }
                 }
             } catch (e: Exception) {
                 Log.e(tag, "Publish failed to $topic: ${e.message}")

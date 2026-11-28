@@ -31,8 +31,9 @@ import kotlin.math.sqrt
 /**
  * Ultra-Low-Power Drawer Monitor Foreground Service:
  * Stays alive with screen OFF via PARTIAL_WAKE_LOCK while drawing only 2-5mA.
- * Accurately detects drawer opening and closing using sensor fusion (accelerometer + ambient light).
- * Records continuous footage while the drawer is open, segmenting long events into 5-minute clips.
+ * Uses high-accuracy linear acceleration to detect drawer sliding.
+ * Rejects false triggers from light leaks or ambient desk knocks.
+ * Guarantees recording stops when drawer settles, and responds instantly to remote disarm.
  */
 class DrawerMonitorService : Service(), SensorEventListener {
 
@@ -40,7 +41,6 @@ class DrawerMonitorService : Service(), SensorEventListener {
 
     private lateinit var sensorManager: SensorManager
     private var accelSensor: Sensor? = null
-    private var lightSensor: Sensor? = null
     private var wakeLock: PowerManager.WakeLock? = null
 
     private var signalingClient: SignalingClient? = null
@@ -61,27 +61,25 @@ class DrawerMonitorService : Service(), SensorEventListener {
 
     private var currentState = DrawerState.IDLE
     private var drawerOpenTime: Long = 0
+    private var lastMovementTime: Long = 0
     private var segmentStartTime: Long = 0
     private var currentRecordingFile: File? = null
 
-    // Motion Detection Thresholds
-    private var triggerThreshold = 1.15f
+    // Motion Detection Thresholds (Tuned to reject knocks, footsteps, and gap light)
+    private var triggerThreshold = 1.80f
     private val STILLNESS_THRESHOLD = 0.35f
-    private val CLOSING_MOTION_THRESHOLD = 0.95f
-    private val REQUIRED_MOTION_SAMPLES = 2
+    private val CLOSING_MOTION_THRESHOLD = 1.05f
+    private val REQUIRED_MOTION_SAMPLES = 5 // ~100ms sustained pull required (filters out micro-bumps)
 
     // Timing & Segmentation
-    private val SEGMENT_DURATION_MS = 300_000L // 5-minute segments for long openings
+    private val SEGMENT_DURATION_MS = 300_000L // 5-minute clips for extended open events
     private val MIN_OPEN_STABILIZE_MS = 3_000L // 3s opening grace period
-    private val CLOSE_STILLNESS_DURATION_MS = 2_500L // 2.5s stillness AFTER closing motion
+    private val CLOSE_STILLNESS_DURATION_MS = 2_500L // 2.5s stillness after closing bump
+    private val MAX_STILLNESS_TIMEOUT_MS = 10_000L // 10s of complete stillness forces close (never get stuck)
     private val MIN_RECORDING_DURATION_MS = 8_000L // Minimum 8 seconds total clip duration
 
     // Closing detection tracking
     private var hasClosingMotionStarted = false
-    private var closingMotionTime: Long = 0
-
-    // Ambient Light Sensor Tracking
-    private var maxLuxObserved = 0f
 
     // Live Stream state
     private var isLiveStreamActive = false
@@ -152,7 +150,8 @@ class DrawerMonitorService : Service(), SensorEventListener {
     private fun loadPreferences() {
         val prefs = getSharedPreferences(AppConstants.PREFS_NAME, Context.MODE_PRIVATE)
         val sensitivityProgress = prefs.getInt(AppConstants.KEY_SENSITIVITY, 15)
-        triggerThreshold = 0.40f + (sensitivityProgress / 20.0f)
+        // Maps 1..30 slider to 0.86 .. 2.80 m/s² (Default 15 -> 1.80 m/s²)
+        triggerThreshold = 0.80f + (sensitivityProgress / 15.0f)
     }
 
     private fun initSignaling() {
@@ -214,10 +213,19 @@ class DrawerMonitorService : Service(), SensorEventListener {
         currentState = DrawerState.DISARMED
         isArmed = false
         stopLiveFeed()
-        cameraRecorder?.stopRecording()
         sensorManager.unregisterListener(this)
         consecutiveMotionSamples = 0
         hasClosingMotionStarted = false
+
+        if (cameraRecorder?.isCurrentlyRecording == true) {
+            val duration = if (drawerOpenTime > 0) ((System.currentTimeMillis() - drawerOpenTime) / 1000).coerceAtLeast(1) else 1
+            val file = cameraRecorder?.stopRecording()
+            if (file != null) {
+                uploadToCloudAsync(file, duration)
+                signalingClient?.sendDrawerClosed(System.currentTimeMillis(), duration, file.absolutePath)
+            }
+        }
+
         Log.i(tag, "Drawer CCTV successfully DISARMED remotely.")
         signalingClient?.sendDisarmedStatus()
     }
@@ -228,7 +236,6 @@ class DrawerMonitorService : Service(), SensorEventListener {
         isGravityInitialized = false
         consecutiveMotionSamples = 0
         hasClosingMotionStarted = false
-        maxLuxObserved = 0f
         initSensors()
         Log.i(tag, "Drawer CCTV successfully ARMED remotely.")
         signalingClient?.sendArmedStatus()
@@ -241,11 +248,6 @@ class DrawerMonitorService : Service(), SensorEventListener {
         accelSensor?.let {
             sensorManager.registerListener(this, it, SensorManager.SENSOR_DELAY_GAME)
         }
-
-        lightSensor = sensorManager.getDefaultSensor(Sensor.TYPE_LIGHT)
-        lightSensor?.let {
-            sensorManager.registerListener(this, it, SensorManager.SENSOR_DELAY_NORMAL)
-        }
     }
 
     override fun onSensorChanged(event: SensorEvent?) {
@@ -254,25 +256,7 @@ class DrawerMonitorService : Service(), SensorEventListener {
 
         val now = System.currentTimeMillis()
 
-        // Handle Ambient Light Sensor (Multi-Sensor Fusion)
-        if (event.sensor.type == Sensor.TYPE_LIGHT) {
-            val lux = event.values[0]
-            if (currentState == DrawerState.OPEN_RECORDING) {
-                if (lux > maxLuxObserved) {
-                    maxLuxObserved = lux
-                }
-                // If drawer opened in a lit room (> 3 lux) and suddenly drops to pitch dark (<= 0.5 lux),
-                // drawer was closed into the dark cabinet!
-                if (maxLuxObserved >= 3.0f && lux <= 0.5f && (now - drawerOpenTime >= MIN_OPEN_STABILIZE_MS)) {
-                    Log.d(tag, "Light sensor detected pitch darkness (drawer shut). Closing event confirmed.")
-                    hasClosingMotionStarted = true
-                    closingMotionTime = now - (CLOSE_STILLNESS_DURATION_MS - 500)
-                }
-            }
-            return
-        }
-
-        // Handle Accelerometer
+        // Dynamic Gravity Filter (Isolates pure linear drawer motion)
         val alpha = 0.85f
         if (!isGravityInitialized) {
             gravity[0] = event.values[0]
@@ -293,7 +277,7 @@ class DrawerMonitorService : Service(), SensorEventListener {
 
         when (currentState) {
             DrawerState.IDLE -> {
-                // Closed drawer waiting for opening slide
+                // Must sustain acceleration across 5 samples (~100ms) to ensure it's a real slide, not a desk tap
                 if (linearAccel > triggerThreshold) {
                     consecutiveMotionSamples++
                     if (consecutiveMotionSamples >= REQUIRED_MOTION_SAMPLES) {
@@ -306,34 +290,38 @@ class DrawerMonitorService : Service(), SensorEventListener {
             }
 
             DrawerState.OPEN_RECORDING -> {
-                // Continuous 5-minute segmentation rollover
+                // Continuous 5-minute rollover for long open periods
                 if (now - segmentStartTime >= SEGMENT_DURATION_MS) {
                     rotateRecordingSegment()
                 }
 
-                // Grace period: ignore close triggers for first 3 seconds after opening
+                // Initial 3s grace period for drawer opening
                 if (now - drawerOpenTime < MIN_OPEN_STABILIZE_MS) {
+                    lastMovementTime = now
                     return
                 }
 
-                // Accurate Closing Detection:
-                // Require an actual closing push/slam followed by stillness before closing
-                if (!hasClosingMotionStarted) {
+                // Detect movement vs stillness
+                if (linearAccel > STILLNESS_THRESHOLD) {
+                    lastMovementTime = now
                     if (linearAccel > CLOSING_MOTION_THRESHOLD) {
                         hasClosingMotionStarted = true
-                        closingMotionTime = now
-                        Log.d(tag, "Closing push/bump detected! Waiting for drawer to settle...")
+                        Log.d(tag, "Closing push/bump detected ($linearAccel m/s²). Waiting for drawer to settle...")
                     }
                 } else {
-                    if (linearAccel > STILLNESS_THRESHOLD) {
-                        // Still vibrating or moving during close
-                        closingMotionTime = now
-                    } else {
-                        // Settled and stationary after the closing push
-                        if (now - closingMotionTime >= CLOSE_STILLNESS_DURATION_MS) {
-                            onDrawerClosed()
-                            return
-                        }
+                    // Drawer is still
+                    val stillnessDuration = now - lastMovementTime
+                    // A) Fast close: closing push was detected and drawer has settled for 2.5s
+                    if (hasClosingMotionStarted && stillnessDuration >= CLOSE_STILLNESS_DURATION_MS) {
+                        Log.d(tag, "Drawer settled after closing push. Finalizing close.")
+                        onDrawerClosed()
+                        return
+                    }
+                    // B) Stillness timeout: 10s of complete stillness means interaction is finished
+                    if (stillnessDuration >= MAX_STILLNESS_TIMEOUT_MS) {
+                        Log.d(tag, "Drawer still for 10s. Interaction complete. Finalizing close.")
+                        onDrawerClosed()
+                        return
                     }
                 }
             }
@@ -353,10 +341,11 @@ class DrawerMonitorService : Service(), SensorEventListener {
         if (isLiveStreamActive) {
             stopLiveFeed()
         }
-        drawerOpenTime = System.currentTimeMillis()
-        segmentStartTime = drawerOpenTime
+        val now = System.currentTimeMillis()
+        drawerOpenTime = now
+        segmentStartTime = now
+        lastMovementTime = now
         hasClosingMotionStarted = false
-        maxLuxObserved = 0f
 
         Log.d(tag, "🚨 DRAWER OPENED DETECTED! Initiating ultra-wide silent recording and alert...")
 
@@ -397,7 +386,7 @@ class DrawerMonitorService : Service(), SensorEventListener {
 
         if (durationSoFar < MIN_RECORDING_DURATION_MS) {
             val remainingMs = MIN_RECORDING_DURATION_MS - durationSoFar
-            Log.d(tag, "Drawer closed quickly (${durationSoFar}ms). Buffering post-close for ${remainingMs}ms...")
+            Log.d(tag, "Buffering post-close for ${remainingMs}ms...")
             serviceScope.launch {
                 kotlinx.coroutines.delay(remainingMs)
                 finalizeDrawerClose(System.currentTimeMillis())
@@ -420,7 +409,6 @@ class DrawerMonitorService : Service(), SensorEventListener {
         }
 
         hasClosingMotionStarted = false
-        maxLuxObserved = 0f
         currentState = DrawerState.IDLE
     }
 

@@ -35,8 +35,17 @@ class ViewerNotificationService : Service() {
         const val CHANNEL_SERVICE = "viewer_service_channel"
         const val ACTION_START = "com.cctv.drawer.ACTION_START_VIEWER_SERVICE"
         const val ACTION_STOP = "com.cctv.drawer.ACTION_STOP_VIEWER_SERVICE"
+        const val ACTION_DISARM_REMOTE = "com.cctv.drawer.ACTION_DISARM_REMOTE"
 
         var isRunning = false
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (intent?.action == ACTION_DISARM_REMOTE) {
+            signalingClient?.sendDisarmCommand()
+            historyManager.addEvent("🛑 Sent DISARM command from Notification")
+        }
+        return START_STICKY
     }
 
     override fun onCreate() {
@@ -102,6 +111,14 @@ class ViewerNotificationService : Service() {
 
         val soundUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
 
+        val disarmIntent = Intent(this, ViewerNotificationService::class.java).apply {
+            action = ACTION_DISARM_REMOTE
+        }
+        val disarmPending = PendingIntent.getService(
+            this, 999, disarmIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or (if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) PendingIntent.FLAG_IMMUTABLE else 0)
+        )
+
         val notification = NotificationCompat.Builder(this, CHANNEL_ALERT)
             .setSmallIcon(R.drawable.ic_cctv_lock)
             .setContentTitle(title)
@@ -114,6 +131,7 @@ class ViewerNotificationService : Service() {
             .setVibrate(longArrayOf(0, 300, 200, 300))
             .setAutoCancel(true)
             .setContentIntent(pendingIntent)
+            .addAction(R.drawable.ic_cctv_lock, "🛑 Disarm Camera", disarmPending)
             .build()
 
         val manager = getSystemService(NotificationManager::class.java)
