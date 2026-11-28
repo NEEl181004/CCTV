@@ -157,13 +157,13 @@ class SilentCameraRecorder(private val context: Context) {
             setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
             setOutputFile(outputFile.absolutePath)
 
-            // Optimized for Samsung Galaxy A7 (Exynos 7580)
+            // Optimized for Samsung Galaxy A7 (Exynos 7580) with 16GB Storage Constraint
             setVideoEncoder(MediaRecorder.VideoEncoder.H264)
             setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
-            setVideoEncodingBitRate(2_500_000) // 2.5 Mbps (good quality & low thermal impact)
+            setVideoEncodingBitRate(1_800_000) // 1.8 Mbps (~13 MB per minute; ~4.5 MB per drawer opening)
             setVideoFrameRate(24)
-            setVideoSize(1280, 720) // 720p HD is ideal for low power & high fidelity
-            setAudioEncodingBitRate(96_000)
+            setVideoSize(1280, 720) // 720p HD
+            setAudioEncodingBitRate(64_000)
             setAudioSamplingRate(44100)
 
             prepare()
@@ -182,10 +182,50 @@ class SilentCameraRecorder(private val context: Context) {
     }
 
     private fun createOutputFile(): File {
-        val moviesDir = context.getExternalFilesDir(Environment.DIRECTORY_MOVIES)
+        // Prefer external MicroSD card if inserted, fallback to internal storage
+        val dirs = context.getExternalFilesDirs(Environment.DIRECTORY_MOVIES)
+        val targetDir = (if (dirs.size > 1 && dirs[1] != null && dirs[1].canWrite()) dirs[1] else dirs[0])
             ?: context.filesDir
+
+        if (!targetDir.exists()) {
+            targetDir.mkdirs()
+        }
+
+        // Enforce Circular FIFO Storage: Never let 16GB phone run out of disk space
+        ensureStorageSpace(targetDir)
+
         val timeStamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
-        return File(moviesDir, "DRAWER_EVENT_$timeStamp.mp4")
+        return File(targetDir, "DRAWER_EVENT_$timeStamp.mp4")
+    }
+
+    /**
+     * Circular FIFO Storage Manager:
+     * If free space drops below 500MB or CCTV recordings exceed 2.5GB,
+     * deletes the oldest video clips so the phone never fills up or crashes.
+     */
+    private fun ensureStorageSpace(directory: File) {
+        try {
+            val usableSpace = directory.usableSpace // bytes
+            val minFreeSpaceBytes = 500L * 1024 * 1024 // Keep at least 500 MB free
+            val maxCctvPoolBytes = 2500L * 1024 * 1024 // Cap CCTV recordings pool at 2.5 GB
+
+            val videoFiles = directory.listFiles { file ->
+                file.isFile && file.name.startsWith("DRAWER_EVENT_") && file.name.endsWith(".mp4")
+            }?.sortedBy { it.lastModified() }?.toMutableList() ?: return
+
+            var totalPoolSize = videoFiles.sumOf { it.length() }
+
+            while (videoFiles.isNotEmpty() && (usableSpace < minFreeSpaceBytes || totalPoolSize > maxCctvPoolBytes)) {
+                val oldestFile = videoFiles.removeAt(0)
+                val fileSize = oldestFile.length()
+                if (oldestFile.delete()) {
+                    totalPoolSize -= fileSize
+                    Log.i(tag, "Auto-cleaned oldest CCTV clip to preserve space: ${oldestFile.name}")
+                }
+            }
+        } catch (e: Exception) {
+            Log.e(tag, "Error managing storage space: ${e.message}")
+        }
     }
 
     private fun startBackgroundThread() {
