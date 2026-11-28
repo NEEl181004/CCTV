@@ -102,6 +102,7 @@ class LiveStreamBroadcaster(
 
             val requestBuilder = camera.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
                 addTarget(readerSurface)
+                set(CaptureRequest.JPEG_QUALITY, 45.toByte()) // Fast ISP encoding & ~12KB frames
                 set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
                 // Zero flash for covert streaming
                 set(CaptureRequest.FLASH_MODE, CaptureRequest.FLASH_MODE_OFF)

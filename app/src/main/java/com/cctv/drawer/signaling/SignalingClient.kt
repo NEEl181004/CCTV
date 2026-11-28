@@ -10,6 +10,7 @@ import kotlinx.coroutines.launch
 import org.eclipse.paho.client.mqttv3.*
 import org.eclipse.paho.client.mqttv3.persist.MemoryPersistence
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Remote Signaling Client (Option B):
@@ -44,6 +45,7 @@ class SignalingClient(
                     connectionTimeout = 15
                     keepAliveInterval = 30
                     isAutomaticReconnect = true
+                    maxInflight = 200 // Prevent queue limit overflow
                 }
 
                 mqttClient?.setCallback(object : MqttCallbackExtended {
@@ -155,16 +157,23 @@ class SignalingClient(
         publish(streamTopic, data)
     }
 
+    private val isTransmittingFrame = AtomicBoolean(false)
+
     fun sendStreamFrame(jpegBytes: ByteArray) {
+        // Strict Backpressure: Skip frame if previous frame is still uploading to network
+        // This eliminates message pileup and guarantees zero-freeze real-time streaming
+        if (!isTransmittingFrame.compareAndSet(false, true)) return
+
         scope.launch {
             try {
                 if (mqttClient?.isConnected == true) {
-                    // QoS 0 for real-time video frames (drop late frames instead of stalling)
                     val message = MqttMessage(jpegBytes).apply { qos = 0 }
                     mqttClient?.publish(streamTopic, message)
                 }
             } catch (e: Exception) {
-                // Ignore transient frame drop
+                // Drop frame cleanly on transient network hiccup
+            } finally {
+                isTransmittingFrame.set(false)
             }
         }
     }

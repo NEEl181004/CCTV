@@ -17,8 +17,12 @@ import com.cctv.drawer.common.AppConstants
 import com.cctv.drawer.databinding.ActivityViewerBinding
 import com.cctv.drawer.signaling.SignalingClient
 import com.google.gson.JsonObject
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
 import java.util.*
+import java.util.concurrent.atomic.AtomicBoolean
 
 class ViewerModeActivity : AppCompatActivity() {
 
@@ -119,18 +123,31 @@ class ViewerModeActivity : AppCompatActivity() {
         }
     }
 
+    private val decodeScope = CoroutineScope(Dispatchers.Default)
+    private val isDecoding = AtomicBoolean(false)
+
     private fun handleLiveFrame(frameBytes: ByteArray) {
-        try {
-            val bitmap = BitmapFactory.decodeByteArray(frameBytes, 0, frameBytes.size) ?: return
-            runOnUiThread {
-                if (isLiveStreamActive) {
-                    binding.ivLiveFrame.setImageBitmap(bitmap)
-                    binding.ivLiveFrame.visibility = View.VISIBLE
-                    binding.layoutStreamPlaceholder.visibility = View.GONE
+        if (!isLiveStreamActive) return
+        // Drop incoming frame if previous is still decoding to keep video perfectly fluid in real time
+        if (!isDecoding.compareAndSet(false, true)) return
+
+        decodeScope.launch {
+            try {
+                val bitmap = BitmapFactory.decodeByteArray(frameBytes, 0, frameBytes.size)
+                if (bitmap != null && isLiveStreamActive) {
+                    runOnUiThread {
+                        binding.ivLiveFrame.setImageBitmap(bitmap)
+                        if (binding.ivLiveFrame.visibility != View.VISIBLE) {
+                            binding.ivLiveFrame.visibility = View.VISIBLE
+                            binding.layoutStreamPlaceholder.visibility = View.GONE
+                        }
+                    }
                 }
+            } catch (e: Exception) {
+                e.printStackTrace()
+            } finally {
+                isDecoding.set(false)
             }
-        } catch (e: Exception) {
-            e.printStackTrace()
         }
     }
 

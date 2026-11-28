@@ -67,6 +67,7 @@ class DrawerMonitorService : Service(), SensorEventListener {
     private val REQUIRED_MOTION_SAMPLES = 3 // ~300ms sustained pull required to avoid fake bumps
     private val STILLNESS_THRESHOLD = 0.30f // m/s² threshold below which is stationary
     private val CLOSE_STILLNESS_DURATION_MS = 2500L // 2.5s of stillness = closed
+    private val MIN_RECORDING_DURATION_MS = 8000L // Minimum 8 seconds recording to capture short 2-3s openings fully
 
     override fun onCreate() {
         super.onCreate()
@@ -173,7 +174,8 @@ class DrawerMonitorService : Service(), SensorEventListener {
             ?: sensorManager.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)
 
         accelSensor?.let {
-            sensorManager.registerListener(this, it, SensorManager.SENSOR_DELAY_NORMAL)
+            // SENSOR_DELAY_GAME (~20ms rate) for immediate sub-50ms slide detection
+            sensorManager.registerListener(this, it, SensorManager.SENSOR_DELAY_GAME)
         }
     }
 
@@ -237,6 +239,9 @@ class DrawerMonitorService : Service(), SensorEventListener {
     }
 
     private fun onDrawerOpened() {
+        if (isLiveStreamActive) {
+            stopLiveFeed()
+        }
         isDrawerOpen = true
         drawerOpenTime = System.currentTimeMillis()
         segmentStartTime = drawerOpenTime
@@ -244,10 +249,7 @@ class DrawerMonitorService : Service(), SensorEventListener {
 
         Log.d(tag, "🚨 DRAWER OPENED DETECTED! Initiating silent recording and alert...")
 
-        // 1. Send instant alert to Viewer phone
-        signalingClient?.sendDrawerOpened(drawerOpenTime)
-
-        // 2. Start silent video recording immediately
+        // 1. Start silent video recording immediately
         cameraRecorder?.startRecording(
             onStarted = { file ->
                 currentRecordingFile = file
@@ -256,6 +258,9 @@ class DrawerMonitorService : Service(), SensorEventListener {
                 Log.e(tag, "Camera recording error: $error")
             }
         )
+
+        // 2. Send instant alert to Viewer phone
+        signalingClient?.sendDrawerOpened(drawerOpenTime)
     }
 
     private fun rotateRecordingSegment() {
@@ -276,16 +281,33 @@ class DrawerMonitorService : Service(), SensorEventListener {
 
     private fun onDrawerClosed() {
         val closeTime = System.currentTimeMillis()
-        val durationSeconds = (closeTime - drawerOpenTime) / 1000
+        val durationSoFar = closeTime - drawerOpenTime
+
+        // Minimum recording buffer safeguard: If drawer closed in under 8s, continue recording
+        // to guarantee capturing the reach-in, closing motion, and intruder moving away
+        if (durationSoFar < MIN_RECORDING_DURATION_MS) {
+            val remainingMs = MIN_RECORDING_DURATION_MS - durationSoFar
+            Log.d(tag, "Drawer closed in ${durationSoFar}ms. Continuing buffer recording for ${remainingMs}ms...")
+            serviceScope.launch {
+                kotlinx.coroutines.delay(remainingMs)
+                finalizeDrawerClose(System.currentTimeMillis())
+            }
+        } else {
+            finalizeDrawerClose(closeTime)
+        }
+    }
+
+    private fun finalizeDrawerClose(finalCloseTime: Long) {
+        val durationSeconds = ((finalCloseTime - drawerOpenTime) / 1000).coerceAtLeast(1)
         isDrawerOpen = false
 
-        Log.d(tag, "🔒 DRAWER CLOSED! Duration: ${durationSeconds}s. Saving clip...")
+        Log.d(tag, "🔒 DRAWER CLOSED FINALIZED! Total duration: ${durationSeconds}s. Saving clip...")
 
         // 1. Stop recording and save file
         val savedFile = cameraRecorder?.stopRecording()
 
         // 2. Send instant closing alert to Viewer phone
-        signalingClient?.sendDrawerClosed(closeTime, durationSeconds, savedFile?.absolutePath)
+        signalingClient?.sendDrawerClosed(finalCloseTime, durationSeconds, savedFile?.absolutePath)
 
         // 3. Upload to Free Telegram Cloud and auto-delete locally
         if (savedFile != null) {
@@ -308,7 +330,10 @@ class DrawerMonitorService : Service(), SensorEventListener {
     }
 
     private fun startLiveFeed() {
-        if (isLiveStreamActive || isDrawerOpen) return
+        if (isLiveStreamActive || isDrawerOpen || cameraRecorder?.isCurrentlyRecording == true) {
+            Log.w(tag, "Cannot start live feed: drawer is active or recording is in progress")
+            return
+        }
         isLiveStreamActive = true
         Log.i(tag, "Starting live video stream broadcast to viewer...")
 

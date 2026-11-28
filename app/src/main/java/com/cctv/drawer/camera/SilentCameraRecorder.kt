@@ -30,6 +30,7 @@ class SilentCameraRecorder(private val context: Context) {
     private var backgroundHandler: Handler? = null
 
     private var isRecording = false
+    val isCurrentlyRecording: Boolean get() = isRecording
     private var currentOutputFile: File? = null
 
     fun startRecording(onStarted: (File) -> Unit, onError: (String) -> Unit) {
