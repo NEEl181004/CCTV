@@ -58,6 +58,15 @@ class DrawerMonitorService : Service(), SensorEventListener {
 
     // Live Stream state
     private var isLiveStreamActive = false
+    private var isArmed = true
+
+    // High-Accuracy Motion Detection (Filters out Earth's 9.81 m/s² gravity and false knocks)
+    private val gravity = FloatArray(3)
+    private var isGravityInitialized = false
+    private var consecutiveMotionSamples = 0
+    private val REQUIRED_MOTION_SAMPLES = 3 // ~300ms sustained pull required to avoid fake bumps
+    private val STILLNESS_THRESHOLD = 0.30f // m/s² threshold below which is stationary
+    private val CLOSE_STILLNESS_DURATION_MS = 2500L // 2.5s of stillness = closed
 
     override fun onCreate() {
         super.onCreate()
@@ -125,48 +134,102 @@ class DrawerMonitorService : Service(), SensorEventListener {
                 Log.d(tag, "Remote live feed stopped")
                 stopLiveFeed()
             }
+            "disarm" -> {
+                Log.d(tag, "Remote DISARM command received from viewer")
+                disarmService()
+            }
+            "arm" -> {
+                Log.d(tag, "Remote ARM command received from viewer")
+                armService()
+            }
         }
     }
 
+    private fun disarmService() {
+        isArmed = false
+        stopLiveFeed()
+        if (isDrawerOpen) {
+            isDrawerOpen = false
+            cameraRecorder?.stopRecording()
+        }
+        sensorManager.unregisterListener(this)
+        consecutiveMotionSamples = 0
+        Log.i(tag, "Drawer CCTV successfully DISARMED remotely.")
+        signalingClient?.sendDisarmedStatus()
+    }
+
+    private fun armService() {
+        isArmed = true
+        isGravityInitialized = false
+        consecutiveMotionSamples = 0
+        initSensors()
+        Log.i(tag, "Drawer CCTV successfully ARMED remotely.")
+        signalingClient?.sendArmedStatus()
+    }
+
     private fun initSensors() {
-        // Try linear acceleration (gravity-isolated); fallback to standard accelerometer
+        // Fallback to standard accelerometer with dynamic gravity isolation
         accelSensor = sensorManager.getDefaultSensor(Sensor.TYPE_LINEAR_ACCELERATION)
             ?: sensorManager.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)
 
         accelSensor?.let {
-            // SENSOR_DELAY_NORMAL (sampling ~5-10Hz) for absolute minimum power draw
             sensorManager.registerListener(this, it, SensorManager.SENSOR_DELAY_NORMAL)
         }
     }
 
     override fun onSensorChanged(event: SensorEvent?) {
         event ?: return
+        if (!isArmed) return
 
-        val x = event.values[0]
-        val y = event.values[1]
-        val z = event.values[2]
+        // 1. Dynamic Gravity Filter: Strips Earth's 9.81 m/s² gravity from accelerometer
+        val alpha = 0.85f
+        if (!isGravityInitialized) {
+            gravity[0] = event.values[0]
+            gravity[1] = event.values[1]
+            gravity[2] = event.values[2]
+            isGravityInitialized = true
+            return
+        }
 
-        val magnitude = sqrt((x * x + y * y + z * z).toDouble()).toFloat()
+        gravity[0] = alpha * gravity[0] + (1 - alpha) * event.values[0]
+        gravity[1] = alpha * gravity[1] + (1 - alpha) * event.values[1]
+        gravity[2] = alpha * gravity[2] + (1 - alpha) * event.values[2]
 
-        // If drawer is closed, check for opening jerk / slide
+        // True linear acceleration without gravity! (At rest = 0.00 m/s²)
+        val linearX = event.values[0] - gravity[0]
+        val linearY = event.values[1] - gravity[1]
+        val linearZ = event.values[2] - gravity[2]
+        val linearAccel = sqrt((linearX * linearX + linearY * linearY + linearZ * linearZ).toDouble()).toFloat()
+
+        val now = System.currentTimeMillis()
+
         if (!isDrawerOpen) {
-            if (magnitude > triggerThreshold) {
-                onDrawerOpened()
+            // DRAWER IS CLOSED: Detect real horizontal drawer sliding motion
+            if (linearAccel > triggerThreshold) {
+                consecutiveMotionSamples++
+                // Require sustained movement across 3 samples (~300ms) to discard knocks/table bumps
+                if (consecutiveMotionSamples >= REQUIRED_MOTION_SAMPLES) {
+                    consecutiveMotionSamples = 0
+                    onDrawerOpened()
+                }
+            } else {
+                if (consecutiveMotionSamples > 0) {
+                    consecutiveMotionSamples--
+                }
             }
         } else {
-            val now = System.currentTimeMillis()
-            // Drawer is currently open; track stillness to detect when it closes
-            if (magnitude > 0.8f) {
+            // DRAWER IS OPEN: Track physical movement vs stillness
+            if (linearAccel > STILLNESS_THRESHOLD) {
                 lastMovementTime = now
             } else {
-                // If drawer has been stationary for 3.5 seconds, consider it closed
-                if (now - lastMovementTime > 3500) {
+                // If drawer has been stationary for 2.5 seconds, drawer has settled / closed!
+                if (now - lastMovementTime > CLOSE_STILLNESS_DURATION_MS) {
                     onDrawerClosed()
                     return
                 }
             }
 
-            // Continuous Open Safeguard: If open > 120s, chunk segment to Telegram Cloud and continue
+            // Continuous Open Safeguard: If open > 120s, segment clip to Telegram Cloud and continue
             if (now - segmentStartTime > 120_000) {
                 rotateRecordingSegment()
             }
@@ -297,6 +360,9 @@ class DrawerMonitorService : Service(), SensorEventListener {
     }
 
     override fun onDestroy() {
+        isArmed = false
+        isDrawerOpen = false
+        isLiveStreamActive = false
         sensorManager.unregisterListener(this)
         liveBroadcaster?.stopStreaming()
         cameraRecorder?.stopRecording()
@@ -304,6 +370,8 @@ class DrawerMonitorService : Service(), SensorEventListener {
         wakeLock?.let {
             if (it.isHeld) it.release()
         }
+        @Suppress("DEPRECATION")
+        stopForeground(true)
         super.onDestroy()
     }
 

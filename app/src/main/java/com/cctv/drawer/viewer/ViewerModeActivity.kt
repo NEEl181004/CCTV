@@ -31,6 +31,7 @@ class ViewerModeActivity : AppCompatActivity() {
 
     private var isLiveStreamActive = false
     private var isAuthorized = false
+    private var isCameraArmed = true
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -69,9 +70,33 @@ class ViewerModeActivity : AppCompatActivity() {
             toggleLiveFeed()
         }
 
+        binding.btnToggleArmRemote.setOnClickListener {
+            toggleRemoteArm()
+        }
+
         binding.btnClearLog.setOnClickListener {
             eventLogs.clear()
             logAdapter.notifyDataSetChanged()
+        }
+    }
+
+    private fun toggleRemoteArm() {
+        if (isCameraArmed) {
+            signalingClient?.sendDisarmCommand()
+            isCameraArmed = false
+            binding.btnToggleArmRemote.text = "🛡️ Arm"
+            binding.btnToggleArmRemote.backgroundTintList = ContextCompat.getColorStateList(this, R.color.accent_green)
+            binding.tvDrawerLiveBadge.text = "🛑 CAMERA DISARMED"
+            binding.tvDrawerLiveBadge.setTextColor(ContextCompat.getColor(this, R.color.text_secondary))
+            addLogEntry("🛑 Sent DISARM command to camera (Monitoring stopped)")
+        } else {
+            signalingClient?.sendArmCommand()
+            isCameraArmed = true
+            binding.btnToggleArmRemote.text = "🛑 Disarm"
+            binding.btnToggleArmRemote.backgroundTintList = ContextCompat.getColorStateList(this, R.color.accent_red)
+            binding.tvDrawerLiveBadge.text = "🔒 DRAWER CLOSED"
+            binding.tvDrawerLiveBadge.setTextColor(ContextCompat.getColor(this, R.color.accent_green))
+            addLogEntry("🛡️ Sent ARM command to camera (Monitoring resumed)")
         }
     }
 
@@ -126,6 +151,22 @@ class ViewerModeActivity : AppCompatActivity() {
                 binding.tvDrawerLiveBadge.text = "🔒 DRAWER CLOSED"
                 binding.tvDrawerLiveBadge.setTextColor(ContextCompat.getColor(this, R.color.accent_green))
                 addLogEntry("🔒 [$timeStr] Drawer CLOSED (Open duration: ${duration}s)")
+            }
+            "disarmed" -> {
+                isCameraArmed = false
+                binding.btnToggleArmRemote.text = "🛡️ Arm"
+                binding.btnToggleArmRemote.backgroundTintList = ContextCompat.getColorStateList(this, R.color.accent_green)
+                binding.tvDrawerLiveBadge.text = "🛑 CAMERA DISARMED"
+                binding.tvDrawerLiveBadge.setTextColor(ContextCompat.getColor(this, R.color.text_secondary))
+                addLogEntry("🛑 [$timeStr] Camera was DISARMED")
+            }
+            "armed" -> {
+                isCameraArmed = true
+                binding.btnToggleArmRemote.text = "🛑 Disarm"
+                binding.btnToggleArmRemote.backgroundTintList = ContextCompat.getColorStateList(this, R.color.accent_red)
+                binding.tvDrawerLiveBadge.text = "🔒 DRAWER CLOSED"
+                binding.tvDrawerLiveBadge.setTextColor(ContextCompat.getColor(this, R.color.accent_green))
+                addLogEntry("🛡️ [$timeStr] Camera was ARMED")
             }
         }
     }

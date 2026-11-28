@@ -123,6 +123,34 @@ class SignalingClient(
         publish(commandTopic, payload)
     }
 
+    fun sendDisarmCommand() {
+        val payload = JsonObject().apply {
+            addProperty("command", "disarm")
+        }
+        publish(commandTopic, payload)
+    }
+
+    fun sendArmCommand() {
+        val payload = JsonObject().apply {
+            addProperty("command", "arm")
+        }
+        publish(commandTopic, payload)
+    }
+
+    fun sendArmedStatus() {
+        val payload = JsonObject().apply {
+            addProperty("event", "armed")
+        }
+        publish(statusTopic, payload)
+    }
+
+    fun sendDisarmedStatus() {
+        val payload = JsonObject().apply {
+            addProperty("event", "disarmed")
+        }
+        publish(statusTopic, payload)
+    }
+
     fun sendStreamData(data: JsonObject) {
         publish(streamTopic, data)
     }
